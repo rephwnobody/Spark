@@ -1,0 +1,1415 @@
+name: LockOS Glass APK
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Projeyi oluştur
+        run: |
+          set -e
+          mkdir -p app
+          cat > app/build.gradle <<'LOCKOS_EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.lockos.glass'
+              compileSdk 35
+              defaultConfig { applicationId 'com.lockos.glass'; minSdk 33; targetSdk 35
+                  versionCode Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '1'); versionName '1.0' }
+              signingConfigs { perm { storeFile file('perm.p12'); storeType 'pkcs12'
+                  storePassword 'lockosglass'; keyAlias 'lockos'; keyPassword 'lockosglass' } }
+              buildTypes { release { signingConfig signingConfigs.perm; minifyEnabled false } }
+              lint { checkReleaseBuilds false; abortOnError false }
+          }
+          dependencies { compileOnly 'de.robv.android.xposed:api:82' }
+          LOCKOS_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'LOCKOS_EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="LockOS Glass" android:icon="@drawable/ic" android:theme="@style/App"
+                  android:directBootAware="true">
+                  <meta-data android:name="xposedmodule" android:value="true"/>
+                  <meta-data android:name="xposeddescription" android:value="ColorOS 17 tarzı kilit ekranı (One UI 8.5+)"/>
+                  <meta-data android:name="xposedminversion" android:value="93"/>
+                  <meta-data android:name="xposedscope" android:resource="@array/scope"/>
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter><action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+                  </activity>
+                  <provider android:name=".Store" android:authorities="com.lockos.glass.store"
+                      android:exported="true" android:directBootAware="true"/>
+              </application>
+          </manifest>
+          LOCKOS_EOF
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/xposed_init <<'LOCKOS_EOF'
+          com.lockos.glass.Hook
+          LOCKOS_EOF
+          mkdir -p app/src/main/java/com/lockos/glass
+          cat > app/src/main/java/com/lockos/glass/Cfg.java <<'LOCKOS_EOF'
+          package com.lockos.glass;
+
+          import android.content.Context;
+          import android.graphics.*;
+          import android.net.Uri;
+          import android.os.*;
+          import java.io.*;
+
+          final class Cfg {
+              static final Uri URI = Uri.parse("content://com.lockos.glass.store");
+              static final String[] FONTS = {"Sistem", "BebasNeue", "Anton", "Righteous", "Pacifico", "Lobster",
+                      "AbrilFatface", "DMSerifDisplay", "Monoton", "Audiowide", "PressStart2P", "Özel dosya"};
+              static final String[] CLOCKS = {"Klasik", "Dikey", "İnce çizgi", "Cam", "Yan yana", "İki renk"};
+              static final String[] ENTER = {"Yumuşak belirme", "Aşağıdan kayma", "Yakınlaşma", "Yaylanma", "Sıvı"};
+              static final String[] WRONG = {"Düşme", "Dağılma", "Sallanma"};
+              static final String[] FPS = {"Halkalar", "Işık noktası", "Kilit", "Kalp", "Yıldız", "Özel görsel"};
+              static final String[] COLORS = {"#FFFFFF", "#9ED0FF", "#FFD38A", "#FFA6C9", "#B6F5B0", "#D5B8FF"};
+              static final String HIDE = "keyguard_status_view,keyguard_status_area,lockscreen_clock_view,"
+                      + "lockscreen_clock_view_large,keyguard_clock_container";
+
+              private static Bundle data = new Bundle();
+
+              static void load(Context c) {
+                  try {
+                      Bundle b = c.getContentResolver().call(URI, "all", null, null);
+                      if (b != null) data = b;
+                  } catch (Throwable t) { Hook.log("ayar okunamadı: " + t); }
+              }
+              static void put(Context c, String k, String v) {
+                  data.putString(k, v);
+                  try {
+                      Bundle b = new Bundle();
+                      b.putString("v", v);
+                      c.getContentResolver().call(URI, "put", k, b);
+                  } catch (Throwable t) { Hook.log("ayar yazılamadı: " + t); }
+              }
+              static String s(String k, String d) { String v = data.getString(k); return v == null ? d : v; }
+              static int i(String k, int d) {
+                  try { return Integer.parseInt(s(k, "" + d)); } catch (Exception e) { return d; }
+              }
+              static boolean on(String k) { return i(k, 1) == 1; }
+
+              private static InputStream open(Context c, String name) throws IOException {
+                  return c.getContentResolver().openInputStream(Uri.withAppendedPath(URI, name));
+              }
+              /** module: kendi APK'mızın context'i (hazır fontlar assets içinde). */
+              static Typeface font(Context c, Context module) {
+                  int f = i("font", 0);
+                  try {
+                      if (f == FONTS.length - 1) {
+                          File tmp = new File(c.getCacheDir(), "lockos_font");
+                          try (InputStream in = open(c, "font"); OutputStream out = new FileOutputStream(tmp)) {
+                              in.transferTo(out);
+                          }
+                          return Typeface.createFromFile(tmp);
+                      }
+                      if (f > 0 && f < FONTS.length) return Typeface.createFromAsset(module.getAssets(), FONTS[f] + ".ttf");
+                  } catch (Throwable t) { Hook.log("font: " + t); }
+                  return Typeface.create("sec", Typeface.BOLD);
+              }
+              static Bitmap customIcon(Context c) {
+                  try (InputStream in = open(c, "fp")) { return BitmapFactory.decodeStream(in); }
+                  catch (Throwable t) { return null; }
+              }
+          }
+          LOCKOS_EOF
+          mkdir -p app/src/main/java/com/lockos/glass
+          cat > app/src/main/java/com/lockos/glass/ClockView.java <<'LOCKOS_EOF'
+          package com.lockos.glass;
+
+          import android.content.Context;
+          import android.graphics.*;
+          import android.view.View;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          class ClockView extends View {
+              private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              Typeface face = Typeface.DEFAULT_BOLD;
+
+              ClockView(Context c) { super(c); }
+
+              @Override protected void onDraw(Canvas c) {
+                  float dp = getResources().getDisplayMetrics().density;
+                  int style = Cfg.i("clock", 0);
+                  int color;
+                  try { color = Color.parseColor(Cfg.s("color", "#FFFFFF")); } catch (Exception e) { color = Color.WHITE; }
+                  float size = Cfg.i("size", 92) * dp;
+                  boolean h24 = android.text.format.DateFormat.is24HourFormat(getContext());
+                  Date now = new Date();
+                  String h = new SimpleDateFormat(h24 ? "HH" : "h", Locale.getDefault()).format(now);
+                  String m = new SimpleDateFormat("mm", Locale.getDefault()).format(now);
+                  String date = new SimpleDateFormat("d MMMM EEE", Locale.getDefault()).format(now);
+                  float cx = getWidth() / 2f;
+
+                  p.reset();
+                  p.setAntiAlias(true);
+                  p.setTypeface(face);
+                  p.setColor(color);
+                  p.setTextSize(size);
+                  p.setTextAlign(Paint.Align.CENTER);
+                  float full = p.measureText(h + ":" + m);
+                  if (full > getWidth() * 0.92f) { size *= getWidth() * 0.92f / full; p.setTextSize(size); }
+                  float y = size;
+                  if (style == 1) {
+                      c.drawText(h, cx, y, p);
+                      y += size * 0.95f;
+                      c.drawText(m, cx, y, p);
+                  } else if (style == 4) {
+                      p.setTextSize(size * 0.65f);
+                      p.setTextAlign(Paint.Align.LEFT);
+                      c.drawText(h + ":" + m, 24 * dp, y, p);
+                  } else if (style == 5) {
+                      p.setTextAlign(Paint.Align.LEFT);
+                      float x = cx - p.measureText(h + ":" + m) / 2;
+                      c.drawText(h + ":", x, y, p);
+                      p.setColor(Color.rgb(90, 170, 255));
+                      c.drawText(m, x + p.measureText(h + ":"), y, p);
+                  } else {
+                      if (style == 2) { p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(1.8f * dp); }
+                      if (style == 3) {
+                          p.setShader(new LinearGradient(0, 0, getWidth() * 0.3f, size,
+                                  new int[]{0xF2FFFFFF, (color & 0x00FFFFFF) | 0x66000000, 0xD9FFFFFF},
+                                  null, Shader.TileMode.CLAMP));
+                          p.setShadowLayer(14 * dp, 0, 5 * dp, 0x55000000);
+                      }
+                      c.drawText(h + ":" + m, cx, y, p);
+                  }
+                  p.setShader(null);
+                  p.clearShadowLayer();
+                  p.setStyle(Paint.Style.FILL);
+                  p.setColor(color);
+                  p.setTypeface(Typeface.DEFAULT);
+                  p.setTextSize(18 * dp);
+                  p.setTextAlign(style == 4 ? Paint.Align.RIGHT : Paint.Align.CENTER);
+                  c.drawText(date, style == 4 ? getWidth() - 24 * dp : cx, style == 4 ? size * 0.75f : y + 34 * dp, p);
+              }
+          }
+          LOCKOS_EOF
+          mkdir -p app/src/main/java/com/lockos/glass
+          cat > app/src/main/java/com/lockos/glass/FpView.java <<'LOCKOS_EOF'
+          package com.lockos.glass;
+
+          import android.content.Context;
+          import android.graphics.*;
+          import android.view.View;
+
+          class FpView extends View {
+              private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              Bitmap custom;
+              FpView(Context c) { super(c); }
+
+              @Override protected void onDraw(Canvas c) {
+                  float w = getWidth(), x = w / 2, y = getHeight() / 2f, r = w * 0.38f;
+                  int kind = Cfg.i("fp", 0);
+                  if (kind == 5 && custom != null) {
+                      c.drawBitmap(custom, null, new RectF(0, 0, w, getHeight()), p);
+                      return;
+                  }
+                  p.setShader(null);
+                  p.setStyle(Paint.Style.STROKE);
+                  p.setStrokeWidth(w * 0.045f);
+                  p.setStrokeCap(Paint.Cap.ROUND);
+                  p.setColor(Color.WHITE);
+                  if (kind == 1) {
+                      p.setStyle(Paint.Style.FILL);
+                      p.setShader(new RadialGradient(x, y, w / 2, new int[]{0xFFFFFFFF, 0x885AB4FF, 0}, null, Shader.TileMode.CLAMP));
+                      c.drawCircle(x, y, w / 2, p);
+                      p.setShader(null);
+                  } else if (kind == 2) {
+                      c.drawArc(x - r * .5f, y - r, x + r * .5f, y + r * .2f, 180, 180, false, p);
+                      c.drawRoundRect(x - r * .75f, y - r * .35f, x + r * .75f, y + r * .8f, r * .25f, r * .25f, p);
+                  } else if (kind == 3) {
+                      Path h = new Path();
+                      h.moveTo(x, y + r * .8f);
+                      h.cubicTo(x - r * 1.6f, y - r * .2f, x - r * .6f, y - r * 1.3f, x, y - r * .4f);
+                      h.cubicTo(x + r * .6f, y - r * 1.3f, x + r * 1.6f, y - r * .2f, x, y + r * .8f);
+                      c.drawPath(h, p);
+                  } else if (kind == 4) {
+                      Path s = new Path();
+                      for (int i = 0; i < 10; i++) {
+                          double a = -Math.PI / 2 + i * Math.PI / 5;
+                          float d = i % 2 == 0 ? r : r * .45f;
+                          float px = x + (float) Math.cos(a) * d, py = y + (float) Math.sin(a) * d;
+                          if (i == 0) s.moveTo(px, py); else s.lineTo(px, py);
+                      }
+                      s.close();
+                      c.drawPath(s, p);
+                  } else {
+                      for (int i = 1; i <= 4; i++) {
+                          float k = r * i / 4;
+                          c.drawArc(x - k, y - k, x + k, y + k, 150 + i * 23, 250, false, p);
+                      }
+                  }
+              }
+          }
+          LOCKOS_EOF
+          mkdir -p app/src/main/java/com/lockos/glass
+          cat > app/src/main/java/com/lockos/glass/FxView.java <<'LOCKOS_EOF'
+          package com.lockos.glass;
+
+          import android.animation.ValueAnimator;
+          import android.content.Context;
+          import android.graphics.*;
+          import android.view.*;
+          import java.util.*;
+
+          /** En üstte duran, dokunuş almayan efekt katmanı: glow, düşen noktalar, sıvı çekme. */
+          class FxView extends View {
+              private static final class Glow { float x, y, r; long t; }
+              private static final class Dot { float x, y, vx, vy; long t; }
+              private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final List<Glow> glows = new ArrayList<>();
+              private final List<Dot> dots = new ArrayList<>();
+              private final float dp;
+              private float liquidX, liquidPull;
+              private ValueAnimator release;
+              private long last;
+
+              FxView(Context c) { super(c); dp = c.getResources().getDisplayMetrics().density; }
+
+              void glow(float x, float y, float r) {
+                  if (!Cfg.on("glow")) return;
+                  Glow g = new Glow();
+                  g.x = x; g.y = y; g.r = r; g.t = System.currentTimeMillis();
+                  glows.add(g);
+                  postInvalidateOnAnimation();
+              }
+
+              /** Yanlış şifre: noktalar seçilen animasyonla dökülür. */
+              void wrong(int count, float cx, float cy) {
+                  if (!Cfg.on("fall")) return;
+                  int mode = Cfg.i("wrong", 0);
+                  Random rnd = new Random();
+                  dots.clear();
+                  long now = System.currentTimeMillis();
+                  for (int i = 0; i < count; i++) {
+                      Dot d = new Dot();
+                      d.x = cx + (i - (count - 1) / 2f) * 18 * dp;
+                      d.y = cy;
+                      if (mode == 0) { d.vx = (rnd.nextFloat() - .5f) * 90 * dp; d.vy = -rnd.nextFloat() * 160 * dp; }
+                      else if (mode == 1) { d.vx = (rnd.nextFloat() - .5f) * 600 * dp; d.vy = (rnd.nextFloat() - .7f) * 500 * dp; }
+                      d.t = now + (mode == 0 ? i * 35L : 0);
+                      dots.add(d);
+                  }
+                  last = now;
+                  postInvalidateOnAnimation();
+              }
+
+              void pull(float x, float amount) {
+                  if (release != null) release.cancel();
+                  liquidX = x;
+                  liquidPull = Math.max(0, amount);
+                  invalidate();
+              }
+
+              void release() {
+                  if (liquidPull <= 0) return;
+                  release = ValueAnimator.ofFloat(liquidPull, 0);
+                  release.setDuration(520);
+                  release.setInterpolator(new android.view.animation.OvershootInterpolator(2.2f));
+                  release.addUpdateListener(a -> { liquidPull = (float) a.getAnimatedValue(); invalidate(); });
+                  release.start();
+              }
+
+              @Override protected void onDraw(Canvas c) {
+                  long now = System.currentTimeMillis();
+                  boolean more = false;
+                  for (Iterator<Glow> it = glows.iterator(); it.hasNext(); ) {
+                      Glow g = it.next();
+                      float k = (now - g.t) / 480f;
+                      if (k >= 1) { it.remove(); continue; }
+                      float radius = g.r * (1.05f + k * 0.55f);
+                      int a = (int) (Cfg.i("glowPower", 70) * 2.2f * (1 - k));
+                      p.setShader(new RadialGradient(g.x, g.y, radius,
+                              new int[]{Color.argb(a, 255, 255, 255), Color.argb(a / 2, 255, 255, 255), 0},
+                              new float[]{0f, 0.65f, 1f}, Shader.TileMode.CLAMP));
+                      c.drawCircle(g.x, g.y, radius, p);
+                      more = true;
+                  }
+                  p.setShader(null);
+                  float dt = Math.min(0.033f, (now - last) / 1000f);
+                  last = now;
+                  for (Iterator<Dot> it = dots.iterator(); it.hasNext(); ) {
+                      Dot d = it.next();
+                      float age = (now - d.t) / 1000f;
+                      if (age > 0.9f) { it.remove(); continue; }
+                      if (age > 0) {
+                          if (Cfg.i("wrong", 0) == 2) {
+                              d.x += (float) Math.cos(age * 40) * 7 * dp * (0.9f - age);
+                          } else {
+                              d.vy += 1500 * dp * dt;
+                              d.x += d.vx * dt;
+                              d.y += d.vy * dt;
+                          }
+                      }
+                      p.setColor(Color.argb((int) (255 * Math.max(0, Math.min(1, 1 - (age - 0.3f) / 0.6f))), 255, 255, 255));
+                      c.drawCircle(d.x, d.y, 5.5f * dp, p);
+                      more = true;
+                  }
+                  if (liquidPull > 0) {
+                      float h = getHeight(), top = h - Math.min(liquidPull * 0.6f, 220 * dp), w = 140 * dp;
+                      Path path = new Path();
+                      path.moveTo(liquidX - w, h);
+                      path.cubicTo(liquidX - w * 0.45f, h, liquidX - w * 0.5f, top, liquidX, top);
+                      path.cubicTo(liquidX + w * 0.5f, top, liquidX + w * 0.45f, h, liquidX + w, h);
+                      path.close();
+                      p.setShader(new LinearGradient(0, top, 0, h, 0x99FFFFFF, 0x22FFFFFF, Shader.TileMode.CLAMP));
+                      c.drawPath(path, p);
+                      p.setShader(null);
+                      p.setStyle(Paint.Style.STROKE);
+                      p.setStrokeWidth(1.4f * dp);
+                      p.setColor(0xCCFFFFFF);
+                      c.drawPath(path, p);
+                      p.setStyle(Paint.Style.FILL);
+                  }
+                  if (more) postInvalidateOnAnimation();
+              }
+          }
+          LOCKOS_EOF
+          mkdir -p app/src/main/java/com/lockos/glass
+          cat > app/src/main/java/com/lockos/glass/Glass.java <<'LOCKOS_EOF'
+          package com.lockos.glass;
+
+          import android.content.Context;
+          import android.graphics.*;
+          import android.widget.LinearLayout;
+
+          /** Kırılmalı (refraction) cam panel. */
+          class Glass extends LinearLayout {
+              static Bitmap backdrop; // ekranın arkasında duran görsel (kapak veya duvar kağıdı)
+              private static final String SRC =
+                  "uniform shader bg; uniform float2 size; uniform float2 origin;"
+                + "uniform float radius; uniform float refr; uniform float rim; uniform float tint;"
+                + "float sd(float2 p, float2 b, float r){ float2 q=abs(p)-b+r;"
+                + "  return min(max(q.x,q.y),0.0)+length(max(q,float2(0.0)))-r; }"
+                + "half4 main(float2 c){ float2 h=size*0.5; float2 p=c-h; float d=sd(p,h,radius);"
+                + "  if(d>0.0) return half4(0.0);"
+                + "  float e=clamp(1.0+d/max(radius*0.8,1.0),0.0,1.0); float2 n=normalize(p/h+float2(0.0001));"
+                + "  float2 off=-n*e*e*refr; float2 s=c+origin;"
+                + "  half3 col; col.r=bg.eval(s+off*1.08).r; col.g=bg.eval(s+off).g; col.b=bg.eval(s+off*0.92).b;"
+                + "  col=mix(col,half3(1.0),half(tint));"
+                + "  float l=smoothstep(-4.0,0.0,d)*rim*(0.3+0.7*abs(dot(n,float2(-0.707,-0.707))));"
+                + "  col+=half3(half(l)); float a=clamp(-d,0.0,1.0); return half4(col*half(a),half(a)); }";
+
+              private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final float dp;
+              float corner = 32;
+
+              Glass(Context c) {
+                  super(c);
+                  dp = c.getResources().getDisplayMetrics().density;
+                  setOrientation(VERTICAL);
+                  setWillNotDraw(false);
+              }
+
+              @Override protected void onDraw(Canvas canvas) {
+                  float r = Math.min(corner * dp, getHeight() / 2f);
+                  float tint = Cfg.i("tint", 14) / 100f;
+                  Bitmap b = backdrop;
+                  if (b != null && canvas.isHardwareAccelerated() && getWidth() > 0) {
+                      try {
+                          int sw = getResources().getDisplayMetrics().widthPixels;
+                          int sh = getRootView().getHeight();
+                          BitmapShader bs = new BitmapShader(b, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+                          bs.setFilterMode(BitmapShader.FILTER_MODE_LINEAR);
+                          float scale = Math.max((float) sw / b.getWidth(), (float) sh / b.getHeight());
+                          Matrix m = new Matrix();
+                          m.setScale(scale, scale);
+                          m.postTranslate((sw - b.getWidth() * scale) / 2, (sh - b.getHeight() * scale) / 2);
+                          bs.setLocalMatrix(m);
+                          RuntimeShader rs = new RuntimeShader(SRC);
+                          rs.setInputShader("bg", bs);
+                          int[] loc = new int[2];
+                          getLocationOnScreen(loc);
+                          rs.setFloatUniform("size", getWidth(), getHeight());
+                          rs.setFloatUniform("origin", loc[0], loc[1]);
+                          rs.setFloatUniform("radius", r);
+                          rs.setFloatUniform("refr", Cfg.i("refr", 24) * dp);
+                          rs.setFloatUniform("rim", Cfg.i("rim", 45) / 100f);
+                          rs.setFloatUniform("tint", tint);
+                          paint.setShader(rs);
+                          canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
+                          return;
+                      } catch (Throwable t) { Hook.log("shader: " + t); }
+                  }
+                  paint.setShader(null);
+                  paint.setColor(Color.argb((int) (60 + tint * 195), 255, 255, 255));
+                  canvas.drawRoundRect(0, 0, getWidth(), getHeight(), r, r, paint);
+              }
+
+              static Bitmap blur(Bitmap src) {
+                  if (src == null) return null;
+                  int w = Math.max(12, 220 - Cfg.i("blur", 60) * 2);
+                  int h = Math.max(12, w * src.getHeight() / src.getWidth());
+                  Bitmap small = Bitmap.createScaledBitmap(src, w, h, true);
+                  return Bitmap.createScaledBitmap(small, w * 3, h * 3, true);
+              }
+          }
+          LOCKOS_EOF
+          mkdir -p app/src/main/java/com/lockos/glass
+          cat > app/src/main/java/com/lockos/glass/Hook.java <<'LOCKOS_EOF'
+          package com.lockos.glass;
+
+          import android.view.*;
+          import de.robv.android.xposed.*;
+          import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam;
+          import java.lang.ref.WeakReference;
+
+          public class Hook implements IXposedHookLoadPackage {
+              private static Overlay overlay;
+
+              static void log(String s) {
+                  try { XposedBridge.log("LockOS: " + s); } catch (Throwable ignored) { }
+              }
+
+              @Override public void handleLoadPackage(LoadPackageParam lp) {
+                  if (lp.packageName.equals("com.lockos.glass")) {
+                      XposedHelpers.findAndHookMethod("com.lockos.glass.MainActivity", lp.classLoader, "active",
+                              XC_MethodReplacement.returnConstant(true));
+                      return;
+                  }
+                  if (!lp.packageName.equals("com.android.systemui")) return;
+                  log("SystemUI yüklendi");
+
+                  XposedBridge.hookAllMethods(View.class, "onAttachedToWindow", new XC_MethodHook() {
+                      @Override protected void afterHookedMethod(MethodHookParam p) {
+                          try {
+                              View v = (View) p.thisObject;
+                              String n = v.getClass().getName();
+                              if (n.endsWith("NotificationShadeWindowView") && v instanceof ViewGroup) {
+                                  v.post(() -> {
+                                      try {
+                                          if (overlay == null || !overlay.isAttachedToWindow())
+                                              overlay = new Overlay(v.getContext(), (ViewGroup) v);
+                                          log("katman eklendi");
+                                      } catch (Throwable t) { log("katman: " + t); }
+                                  });
+                              } else if (n.contains("Keyguard") && (n.contains("PINView")
+                                      || n.contains("PasswordView") || n.contains("PatternView"))) {
+                                  Overlay.bouncers.add(new WeakReference<>(v));
+                              }
+                          } catch (Throwable t) { log("attach: " + t); }
+                      }
+                  });
+
+                  XposedBridge.hookAllMethods(ViewGroup.class, "dispatchTouchEvent", new XC_MethodHook() {
+                      @Override protected void beforeHookedMethod(MethodHookParam p) {
+                          Overlay o = overlay;
+                          if (o == null || p.thisObject != o.getParent()) return;
+                          try { o.observe((MotionEvent) p.args[0]); } catch (Throwable t) { log("touch: " + t); }
+                      }
+                  });
+
+                  hook(lp, "com.android.internal.widget.LockPatternUtils", "reportFailedPasswordAttempt", p -> {
+                      Overlay o = overlay;
+                      if (o != null) o.post(o::wrongPassword);
+                  });
+                  hook(lp, "com.android.systemui.statusbar.StatusBarStateControllerImpl", "setState", p -> {
+                      if (p.args.length > 0 && p.args[0] instanceof Integer) Overlay.barState = (Integer) p.args[0];
+                  });
+              }
+
+              private interface After { void run(XC_MethodHook.MethodHookParam p); }
+
+              private static void hook(LoadPackageParam lp, String cls, String method, After a) {
+                  try {
+                      int n = XposedBridge.hookAllMethods(XposedHelpers.findClass(cls, lp.classLoader), method, new XC_MethodHook() {
+                          @Override protected void afterHookedMethod(MethodHookParam p) {
+                              try { a.run(p); } catch (Throwable t) { log(method + ": " + t); }
+                          }
+                      }).size();
+                      log(method + " hook: " + n);
+                  } catch (Throwable t) { log(cls + " bulunamadı: " + t); }
+              }
+          }
+          LOCKOS_EOF
+          mkdir -p app/src/main/java/com/lockos/glass
+          cat > app/src/main/java/com/lockos/glass/MainActivity.java <<'LOCKOS_EOF'
+          package com.lockos.glass;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.res.ColorStateList;
+          import android.content.res.Configuration;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.*;
+          import android.widget.*;
+          import java.io.*;
+
+          /** One UI görünümlü ayar ekranı. */
+          public class MainActivity extends Activity {
+              private static final int BLUE = 0xFF0381FE;
+              private LinearLayout page, card;
+              private boolean dark;
+              private float dp;
+              private int scrollY;
+
+              boolean active() { return false; } // modül etkinse Hook true döndürür
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  dp = getResources().getDisplayMetrics().density;
+                  dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                          == Configuration.UI_MODE_NIGHT_YES;
+                  build();
+              }
+
+              private int px(float v) { return (int) (v * dp); }
+              private String get(String k, String d) { return Store.prefs(this).getString(k, d); }
+              private int num(String k, int d) {
+                  try { return Integer.parseInt(get(k, "" + d)); } catch (Exception e) { return d; }
+              }
+              private void set(String k, String v) {
+                  Store.prefs(this).edit().putString(k, v).commit();
+                  sendBroadcast(new Intent("com.lockos.glass.RELOAD").setPackage("com.android.systemui"));
+              }
+
+              private void build() {
+                  int bg = dark ? 0xFF000000 : 0xFFF2F2F4;
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(bg);
+                  scroll.setFitsSystemWindows(true);
+                  page = new LinearLayout(this);
+                  page.setOrientation(LinearLayout.VERTICAL);
+                  page.setPadding(px(10), 0, px(10), px(40));
+                  scroll.addView(page);
+                  setContentView(scroll);
+                  getWindow().getDecorView().setBackgroundColor(bg);
+                  if (!dark) getWindow().getInsetsController().setSystemBarsAppearance(
+                          WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS,
+                          WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
+
+                  TextView head = label("LockOS Glass", 38, fg());
+                  head.setGravity(Gravity.CENTER);
+                  page.addView(head, new LinearLayout.LayoutParams(-1, px(190)));
+
+                  section("Durum");
+                  row(active() ? "Modül etkin" : "Modül etkin değil",
+                          active() ? "SystemUI kapsamı seçili olmalı" : "LSPosed'da etkinleştirip SystemUI'ı seç", null);
+                  toggle("enabled", "Kilit ekranı katmanı", null);
+                  row("SystemUI'ı yeniden başlat", "Root izni ister", this::restartUi);
+
+                  section("Stok kilit ekranı");
+                  toggle("hideStock", "Stok saat ve widget'ları gizle", "Kapalıysa üzerine bindirilir");
+                  row("Gizlenecek view id'leri", get("hide", Cfg.HIDE), this::editHide);
+                  toggle("debug", "Hata ayıklama günlüğü", "Alt kısma dokununca view id'leri LSPosed loguna yazılır", 0);
+
+                  section("Saat");
+                  choice("clock", "Saat stili", Cfg.CLOCKS);
+                  choice("font", "Yazı tipi", Cfg.FONTS);
+                  row("Özel TTF / OTF yükle", "Seçince yazı tipi otomatik uygulanır", () -> pick(1));
+                  choice("color", "Renk", Cfg.COLORS);
+                  slider("size", "Boyut", 50, 140, 92);
+                  slider("clockY", "Dikey konum (%)", 5, 30, 10);
+                  toggle("longpress", "Basılı tutarak stil değiştir", "Kilit ekranında saate basılı tut");
+
+                  section("Şifre ekranı ve hareket");
+                  toggle("glow", "Tuş glow efekti", null);
+                  slider("glowPower", "Glow gücü", 10, 100, 70);
+                  toggle("fall", "Hatalı şifre animasyonu", null);
+                  choice("wrong", "Hatalı şifre stili", Cfg.WRONG);
+                  toggle("liquid", "Sıvı çekme", "Ekranın altından yukarı sürükle");
+                  choice("enter", "Giriş animasyonu", Cfg.ENTER);
+                  slider("speed", "Animasyon süresi (ms)", 150, 1000, 450);
+
+                  section("Cam");
+                  slider("refr", "Kırılma", 0, 60, 24);
+                  slider("blur", "Bulanıklık", 0, 100, 60);
+                  slider("tint", "Cam rengi", 0, 60, 14);
+                  slider("rim", "Kenar ışığı", 0, 100, 45);
+
+                  section("Now bar");
+                  toggle("nowbar", "Müzik now bar ve oynatıcı", "Bara dokun: aç, kapağa dokun: kapat");
+                  toggle("barGlow", "Glow çerçeve", null);
+                  slider("pillY", "Bar konumu (%)", 65, 90, 82);
+
+                  section("Parmak izi simgesi");
+                  toggle("fpShow", "Simgeyi göster", "Görseldir; okuma yine sensörden yapılır");
+                  choice("fp", "Simge", Cfg.FPS);
+                  row("Yerel görsel seç", "PNG / JPG / WEBP", () -> pick(2));
+                  slider("fpY", "Dikey konum (%)", 70, 95, 87);
+                  slider("fpX", "Yatay kaydırma", -100, 100, 0);
+                  scroll.post(() -> scroll.scrollTo(0, scrollY));
+                  scroll.setOnScrollChangeListener((v, x, y, ox, oy) -> scrollY = y);
+              }
+
+              private int fg() { return dark ? 0xFFFAFAFA : 0xFF010101; }
+
+              private TextView label(String s, int sp, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(sp);
+                  t.setTextColor(color);
+                  t.setTypeface(Typeface.create("sec", Typeface.NORMAL));
+                  return t;
+              }
+
+              private void section(String name) {
+                  TextView t = label(name, 14, 0xFF8C8C8F);
+                  t.setPadding(px(16), px(18), 0, px(8));
+                  page.addView(t);
+                  card = new LinearLayout(this);
+                  card.setOrientation(LinearLayout.VERTICAL);
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(dark ? 0xFF17171A : 0xFFFCFCFF);
+                  d.setCornerRadius(26 * dp);
+                  card.setBackground(d);
+                  card.setClipToOutline(true);
+                  page.addView(card);
+              }
+
+              private LinearLayout row(String title, String sub, Runnable click) {
+                  LinearLayout r = new LinearLayout(this);
+                  r.setGravity(Gravity.CENTER_VERTICAL);
+                  r.setPadding(px(20), px(14), px(20), px(14));
+                  r.setMinimumHeight(px(58));
+                  LinearLayout texts = new LinearLayout(this);
+                  texts.setOrientation(LinearLayout.VERTICAL);
+                  texts.addView(label(title, 17, fg()));
+                  if (sub != null) texts.addView(label(sub, 13, BLUE));
+                  r.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
+                  if (click != null) r.setOnClickListener(v -> click.run());
+                  card.addView(r);
+                  return r;
+              }
+
+              private void toggle(String key, String title, String sub) { toggle(key, title, sub, 1); }
+
+              private void toggle(String key, String title, String sub, int def) {
+                  Switch s = new Switch(this);
+                  s.setChecked(num(key, def) == 1);
+                  int[][] states = {{android.R.attr.state_checked}, {}};
+                  s.setThumbTintList(ColorStateList.valueOf(Color.WHITE));
+                  s.setTrackTintList(new ColorStateList(states, new int[]{BLUE, 0xFF8E8E93}));
+                  s.setOnCheckedChangeListener((v, on) -> set(key, on ? "1" : "0"));
+                  row(title, sub, () -> s.toggle()).addView(s);
+              }
+
+              private void choice(String key, String title, String[] items) {
+                  boolean color = key.equals("color");
+                  int cur = color ? 0 : Math.min(num(key, 0), items.length - 1);
+                  String value = color ? get(key, items[0]) : items[cur];
+                  row(title, value, () -> new AlertDialog.Builder(this).setTitle(title).setItems(items, (d, i) -> {
+                      set(key, color ? items[i] : "" + i);
+                      build();
+                  }).show());
+              }
+
+              private void slider(String key, String title, int min, int max, int def) {
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(px(20), px(12), px(20), px(8));
+                  TextView t = label(title + ": " + num(key, def), 16, fg());
+                  SeekBar s = new SeekBar(this);
+                  s.setMin(min);
+                  s.setMax(max);
+                  s.setProgress(num(key, def));
+                  s.setProgressTintList(ColorStateList.valueOf(BLUE));
+                  s.setThumbTintList(ColorStateList.valueOf(BLUE));
+                  s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar b, int v, boolean user) { t.setText(title + ": " + v); }
+                      public void onStartTrackingTouch(SeekBar b) { }
+                      public void onStopTrackingTouch(SeekBar b) { set(key, "" + b.getProgress()); }
+                  });
+                  box.addView(t);
+                  box.addView(s, new LinearLayout.LayoutParams(-1, px(36)));
+                  card.addView(box);
+              }
+
+              private void editHide() {
+                  EditText e = new EditText(this);
+                  e.setText(get("hide", Cfg.HIDE));
+                  new AlertDialog.Builder(this).setTitle("Virgülle ayır").setView(e)
+                          .setPositiveButton("Kaydet", (d, w) -> { set("hide", e.getText().toString()); build(); })
+                          .setNeutralButton("Varsayılan", (d, w) -> { set("hide", Cfg.HIDE); build(); }).show();
+              }
+
+              private void restartUi() {
+                  new Thread(() -> {
+                      try {
+                          int code = Runtime.getRuntime().exec(new String[]{"su", "-c", "pkill -f com.android.systemui"}).waitFor();
+                          if (code != 0) toast("Root izni alınamadı");
+                      } catch (Exception e) { toast("Root bulunamadı"); }
+                  }).start();
+              }
+
+              private void toast(String s) { runOnUiThread(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show()); }
+
+              private void pick(int code) {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType(code == 1 ? "*/*" : "image/*");
+                  startActivityForResult(i, code);
+              }
+
+              @Override protected void onActivityResult(int code, int result, Intent data) {
+                  if (result != RESULT_OK || data == null || data.getData() == null) return;
+                  Uri uri = data.getData();
+                  String name = code == 1 ? "font" : "fp";
+                  File tmp = Store.file(this, name + ".tmp");
+                  try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(tmp)) {
+                      in.transferTo(out);
+                  } catch (Exception e) { toast("Dosya okunamadı"); return; }
+                  boolean ok;
+                  try {
+                      ok = code == 1 ? !Typeface.DEFAULT.equals(new Typeface.Builder(tmp).build())
+                              && new Typeface.Builder(tmp).build() != null
+                              : BitmapFactory.decodeFile(tmp.getPath()) != null;
+                  } catch (Exception e) { ok = false; }
+                  if (!ok || !tmp.renameTo(Store.file(this, name))) { toast("Geçersiz dosya"); return; }
+                  set(code == 1 ? "font" : "fp", "" + (code == 1 ? Cfg.FONTS.length - 1 : Cfg.FPS.length - 1));
+                  build();
+              }
+          }
+          LOCKOS_EOF
+          mkdir -p app/src/main/java/com/lockos/glass
+          cat > app/src/main/java/com/lockos/glass/Overlay.java <<'LOCKOS_EOF'
+          package com.lockos.glass;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.media.MediaMetadata;
+          import android.media.session.*;
+          import android.os.*;
+          import android.view.*;
+          import android.view.animation.*;
+          import android.widget.*;
+          import java.lang.ref.WeakReference;
+          import java.util.*;
+
+          class Overlay extends FrameLayout {
+              static final List<WeakReference<View>> bouncers = new ArrayList<>();
+              static int barState = 1;
+
+              private final ViewGroup host;
+              private final Context module;
+              private final float dp;
+              private final int screenW, screenH;
+              final FxView fx;
+              private final ImageView backdrop, art;
+              private final ClockView clock;
+              private final FpView fp;
+              private final Glass player, pill;
+              private final TextView title, artist, pillText, tPos, tDur, play;
+              private final SeekBar seek;
+              private LinearLayout picker;
+              private MediaController media;
+              private String trackKey = "";
+              private boolean open, shown, seeking;
+              private int typed;
+              private float downY;
+              private boolean pulling;
+              private Bitmap wallpaper;
+              private final Set<View> hidden = new HashSet<>();
+
+              private final Runnable loop = new Runnable() {
+                  @Override public void run() {
+                      try { tick(); } catch (Throwable t) { Hook.log("tick: " + t); }
+                      postDelayed(this, shown ? 250 : 400);
+                  }
+              };
+
+              Overlay(Context c, ViewGroup host) throws PackageManager.NameNotFoundException {
+                  super(c);
+                  this.host = host;
+                  module = c.createPackageContext("com.lockos.glass", 0);
+                  dp = c.getResources().getDisplayMetrics().density;
+                  screenW = c.getResources().getDisplayMetrics().widthPixels;
+                  screenH = c.getResources().getDisplayMetrics().heightPixels;
+
+                  backdrop = new ImageView(c);
+                  backdrop.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  addView(backdrop, new LayoutParams(-1, -1));
+                  clock = new ClockView(c);
+                  addView(clock, new LayoutParams(-1, px(270)));
+                  clock.setOnLongClickListener(v -> { if (Cfg.on("longpress")) showPicker(); return true; });
+
+                  art = new ImageView(c);
+                  art.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                  art.setClipToOutline(true);
+                  art.setOutlineProvider(new ViewOutlineProvider() {
+                      @Override public void getOutline(View v, Outline o) {
+                          o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), 30 * dp);
+                      }
+                  });
+                  art.setElevation(12 * dp);
+                  addView(art, new LayoutParams(px(290), px(290), Gravity.CENTER_HORIZONTAL));
+
+                  player = new Glass(c);
+                  player.setPadding(px(20), px(16), px(20), px(14));
+                  player.setClickable(true);
+                  title = text(20, 0xFFFFFFFF);
+                  artist = text(15, 0xCCFFFFFF);
+                  player.addView(title, new LinearLayout.LayoutParams(-1, -2));
+                  player.addView(artist, new LinearLayout.LayoutParams(-1, -2));
+                  seek = new SeekBar(c);
+                  seek.setMax(1000);
+                  seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      public void onProgressChanged(SeekBar s, int v, boolean user) { }
+                      public void onStartTrackingTouch(SeekBar s) { seeking = true; s.getParent().requestDisallowInterceptTouchEvent(true); }
+                      public void onStopTrackingTouch(SeekBar s) {
+                          seeking = false;
+                          if (media != null) media.getTransportControls().seekTo(duration() * s.getProgress() / 1000);
+                      }
+                  });
+                  player.addView(seek, new LinearLayout.LayoutParams(-1, px(34)));
+                  LinearLayout times = new LinearLayout(c);
+                  tPos = text(11, 0xAAFFFFFF);
+                  tDur = text(11, 0xAAFFFFFF);
+                  tDur.setGravity(Gravity.END);
+                  times.addView(tPos, new LinearLayout.LayoutParams(0, -2, 1));
+                  times.addView(tDur, new LinearLayout.LayoutParams(0, -2, 1));
+                  player.addView(times);
+                  LinearLayout buttons = new LinearLayout(c);
+                  button(buttons, "▣", v -> c.sendBroadcast(new Intent(
+                          "com.android.systemui.action.LAUNCH_SYSTEM_MEDIA_OUTPUT_DIALOG").setPackage("com.android.systemui")));
+                  button(buttons, "⏮\uFE0E", v -> { if (media != null) media.getTransportControls().skipToPrevious(); });
+                  play = button(buttons, "⏸\uFE0E", v -> {
+                      if (media == null) return;
+                      if (playing()) media.getTransportControls().pause(); else media.getTransportControls().play();
+                  });
+                  button(buttons, "⏭\uFE0E", v -> { if (media != null) media.getTransportControls().skipToNext(); });
+                  button(buttons, "⊕", v -> {
+                      PlaybackState s = media == null ? null : media.getPlaybackState();
+                      if (s != null && !s.getCustomActions().isEmpty())
+                          media.getTransportControls().sendCustomAction(s.getCustomActions().get(0), null);
+                  });
+                  player.addView(buttons);
+                  addView(player, new LayoutParams(screenW - px(32), -2, Gravity.CENTER_HORIZONTAL));
+
+                  pill = new Glass(c);
+                  pill.setGravity(Gravity.CENTER);
+                  pillText = text(14, 0xFFFFFFFF);
+                  pillText.setPadding(px(18), 0, px(18), 0);
+                  pill.addView(pillText);
+                  pill.setOnClickListener(v -> setOpen(true));
+                  addView(pill, new LayoutParams(px(230), px(52), Gravity.CENTER_HORIZONTAL));
+
+                  art.setOnClickListener(v -> setOpen(false));
+                  backdrop.setOnClickListener(v -> setOpen(false));
+                  backdrop.setClickable(false);
+
+                  fp = new FpView(c);
+                  addView(fp, new LayoutParams(px(64), px(64), Gravity.CENTER_HORIZONTAL));
+
+                  fx = new FxView(c);
+                  host.addView(this, new ViewGroup.LayoutParams(-1, -1));
+                  host.addView(fx, new ViewGroup.LayoutParams(-1, -1));
+                  setVisibility(GONE);
+                  art.setVisibility(GONE);
+                  player.setVisibility(GONE);
+                  pill.setVisibility(GONE);
+                  backdrop.setVisibility(GONE);
+                  reload();
+
+                  BroadcastReceiver r = new BroadcastReceiver() {
+                      @Override public void onReceive(Context x, Intent i) { reload(); }
+                  };
+                  IntentFilter f = new IntentFilter("com.lockos.glass.RELOAD");
+                  f.addAction(Intent.ACTION_USER_UNLOCKED);
+                  c.registerReceiver(r, f, Context.RECEIVER_EXPORTED);
+                  host.post(loop);
+              }
+
+              private int px(float v) { return (int) (v * dp); }
+
+              private TextView text(int sp, int color) {
+                  TextView t = new TextView(getContext());
+                  t.setTextSize(sp);
+                  t.setTextColor(color);
+                  t.setSingleLine(true);
+                  t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                  t.setGravity(Gravity.CENTER);
+                  return t;
+              }
+
+              private TextView button(LinearLayout row, String label, OnClickListener l) {
+                  TextView t = text(26, 0xFFFFFFFF);
+                  t.setText(label);
+                  t.setOnClickListener(l);
+                  row.addView(t, new LinearLayout.LayoutParams(0, px(56), 1));
+                  return t;
+              }
+
+              void reload() {
+                  Cfg.load(getContext());
+                  clock.face = Cfg.font(getContext(), module);
+                  fp.custom = Cfg.customIcon(getContext());
+                  trackKey = "";
+                  try {
+                      WallpaperManager wm = WallpaperManager.getInstance(getContext());
+                      ParcelFileDescriptor pfd = wm.getWallpaperFile(WallpaperManager.FLAG_LOCK);
+                      if (pfd == null) pfd = wm.getWallpaperFile(WallpaperManager.FLAG_SYSTEM);
+                      if (pfd != null) {
+                          try (ParcelFileDescriptor fd = pfd) {
+                              BitmapFactory.Options o = new BitmapFactory.Options();
+                              o.inSampleSize = 4;
+                              wallpaper = Glass.blur(BitmapFactory.decodeFileDescriptor(fd.getFileDescriptor(), null, o));
+                          }
+                      }
+                  } catch (Throwable t) { Hook.log("duvar kağıdı: " + t); }
+                  place();
+                  clock.invalidate();
+                  fp.invalidate();
+              }
+
+              private void place() {
+                  clock.setY(screenH * Cfg.i("clockY", 10) / 100f);
+                  art.setY(screenH * 0.25f);
+                  player.setY(screenH * 0.66f);
+                  pill.setY(screenH * Cfg.i("pillY", 82) / 100f);
+                  fp.setY(screenH * Cfg.i("fpY", 87) / 100f - px(32));
+                  fp.setTranslationX(px(Cfg.i("fpX", 0)));
+              }
+
+              private boolean bouncerVisible() {
+                  for (Iterator<WeakReference<View>> it = bouncers.iterator(); it.hasNext(); ) {
+                      View v = it.next().get();
+                      if (v == null) { it.remove(); continue; }
+                      if (v.isAttachedToWindow() && v.isShown() && v.getAlpha() > 0.05f
+                              && v.getGlobalVisibleRect(new Rect())) return true;
+                  }
+                  return false;
+              }
+
+              private void tick() {
+                  Context c = getContext();
+                  boolean awake = c.getSystemService(PowerManager.class).isInteractive();
+                  boolean locked = c.getSystemService(KeyguardManager.class).isKeyguardLocked();
+                  boolean want = Cfg.on("enabled") && awake && locked && barState == 1 && !bouncerVisible();
+                  if (!locked) { typed = 0; if (open) setOpen(false); }
+                  if (want != shown) {
+                      shown = want;
+                      if (want) { reload(); setVisibility(VISIBLE); enter(); }
+                      else { setVisibility(GONE); hidePicker(); restore(); }
+                  }
+                  if (!shown) return;
+                  hideStock();
+                  fp.setVisibility(Cfg.on("fpShow") ? VISIBLE : GONE);
+                  clock.invalidate();
+                  updateMedia();
+              }
+
+              private void enter() {
+                  int a = Cfg.i("enter", 0);
+                  setAlpha(0);
+                  setTranslationY(a == 1 ? px(90) : a == 4 ? px(160) : 0);
+                  float s = a == 2 ? 1.14f : a == 3 ? 0.82f : 1f;
+                  setScaleX(s);
+                  setScaleY(a == 4 ? 1.12f : s);
+                  animate().alpha(1).translationY(0).scaleX(1).scaleY(1).setDuration(Cfg.i("speed", 450))
+                          .setInterpolator(a >= 3 ? new OvershootInterpolator(1.8f) : new DecelerateInterpolator(2f)).start();
+              }
+
+              private void hideStock() {
+                  if (!Cfg.on("hideStock")) { restore(); return; }
+                  String ids = "," + Cfg.s("hide", Cfg.HIDE).replace(" ", "") + ",";
+                  walk(host, v -> {
+                      if (ids.contains("," + name(v) + ",")) { v.setTransitionAlpha(0f); hidden.add(v); }
+                  });
+              }
+
+              private void restore() {
+                  for (View v : hidden) v.setTransitionAlpha(1f);
+                  hidden.clear();
+              }
+
+              interface Visit { void on(View v); }
+
+              private void walk(View v, Visit f) {
+                  if (v == this || v == fx) return;
+                  f.on(v);
+                  if (v instanceof ViewGroup) {
+                      ViewGroup g = (ViewGroup) v;
+                      for (int i = 0; i < g.getChildCount(); i++) walk(g.getChildAt(i), f);
+                  }
+              }
+
+              static String name(View v) {
+                  if (v.getId() == View.NO_ID) return "";
+                  try { return v.getResources().getResourceEntryName(v.getId()); } catch (Exception e) { return ""; }
+              }
+
+              /** Hata ayıklama: görünür view id'lerini LSPosed loguna yazar. */
+              private void dump() {
+                  walk(host, v -> {
+                      if (v.isShown() && v.getId() != View.NO_ID)
+                          Hook.log("id=" + name(v) + " sınıf=" + v.getClass().getName() + " " + v.getWidth() + "x" + v.getHeight());
+                  });
+              }
+
+              private boolean playing() {
+                  PlaybackState s = media == null ? null : media.getPlaybackState();
+                  return s != null && s.getState() == PlaybackState.STATE_PLAYING;
+              }
+
+              private long duration() {
+                  MediaMetadata m = media == null ? null : media.getMetadata();
+                  return m == null ? 0 : m.getLong(MediaMetadata.METADATA_KEY_DURATION);
+              }
+
+              private void updateMedia() {
+                  media = null;
+                  if (Cfg.on("nowbar")) {
+                      for (MediaController m : getContext().getSystemService(MediaSessionManager.class).getActiveSessions(null)) {
+                          PlaybackState s = m.getPlaybackState();
+                          if (s == null || m.getMetadata() == null) continue;
+                          if (s.getState() == PlaybackState.STATE_PLAYING) { media = m; break; }
+                          if (s.getState() == PlaybackState.STATE_PAUSED && media == null) media = m;
+                      }
+                  }
+                  if (media == null) {
+                      pill.setVisibility(GONE);
+                      if (open) setOpen(false);
+                      Glass.backdrop = wallpaper;
+                      return;
+                  }
+                  MediaMetadata md = media.getMetadata();
+                  String t = String.valueOf(md.getText(MediaMetadata.METADATA_KEY_TITLE));
+                  String a = String.valueOf(md.getText(MediaMetadata.METADATA_KEY_ARTIST));
+                  Bitmap b = md.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+                  if (b == null) b = md.getBitmap(MediaMetadata.METADATA_KEY_ART);
+                  String key = t + a + (b == null ? 0 : b.getWidth());
+                  if (!key.equals(trackKey)) {
+                      trackKey = key;
+                      title.setText(t);
+                      artist.setText(a);
+                      pillText.setText("♫  " + t);
+                      if (b != null && b.getConfig() == Bitmap.Config.HARDWARE) b = b.copy(Bitmap.Config.ARGB_8888, false);
+                      art.setImageBitmap(b);
+                      Bitmap blurred = Glass.blur(b);
+                      backdrop.setImageBitmap(blurred);
+                      art.setTag(blurred);
+                      GradientDrawable glow = new GradientDrawable();
+                      glow.setCornerRadius(40 * dp);
+                      int col = b == null ? 0xFF5AB4FF : Bitmap.createScaledBitmap(b, 1, 1, true).getPixel(0, 0) | 0xFF000000;
+                      glow.setStroke(px(2), col);
+                      pill.setForeground(Cfg.on("barGlow") ? glow : null);
+                      pill.setOutlineSpotShadowColor(col);
+                      pill.setElevation(Cfg.on("barGlow") ? 18 * dp : 0);
+                  }
+                  Glass.backdrop = open && art.getTag() != null ? (Bitmap) art.getTag() : wallpaper;
+                  if (!open) pill.setVisibility(VISIBLE);
+                  play.setText(playing() ? "⏸\uFE0E" : "▶\uFE0E");
+                  PlaybackState s = media.getPlaybackState();
+                  long pos = s.getPosition();
+                  if (playing()) pos += (long) ((SystemClock.elapsedRealtime() - s.getLastPositionUpdateTime()) * s.getPlaybackSpeed());
+                  long dur = duration();
+                  if (!seeking && dur > 0) seek.setProgress((int) (pos * 1000 / dur));
+                  tPos.setText(mmss(pos));
+                  tDur.setText(mmss(dur));
+                  player.invalidate();
+                  pill.invalidate();
+              }
+
+              private static String mmss(long ms) {
+                  return String.format(Locale.US, "%02d:%02d", ms / 60000, ms / 1000 % 60);
+              }
+
+              void setOpen(boolean o) {
+                  if (open == o) return;
+                  open = o;
+                  int ms = Cfg.i("speed", 450);
+                  float lift = -Math.max(0, clock.getY() - screenH * 0.035f);
+                  clock.setPivotX(screenW / 2f);
+                  clock.setPivotY(0);
+                  clock.animate().translationY(clock.getTranslationY()).setDuration(0).start();
+                  clock.animate().y(o ? clock.getY() + lift : screenH * Cfg.i("clockY", 10) / 100f)
+                          .scaleX(o ? 0.72f : 1f).scaleY(o ? 0.72f : 1f).setDuration(ms)
+                          .setInterpolator(new OvershootInterpolator(o ? 0.8f : 1.6f)).start();
+                  backdrop.setClickable(o);
+                  for (View v : new View[]{backdrop, art, player}) {
+                      v.animate().cancel();
+                      if (o) {
+                          v.setVisibility(VISIBLE);
+                          v.setAlpha(0);
+                          if (v != backdrop) { v.setScaleX(0.85f); v.setScaleY(0.85f); }
+                          v.animate().alpha(1).scaleX(1).scaleY(1).setDuration(ms).withEndAction(null).start();
+                      } else {
+                          v.animate().alpha(0).setDuration(ms / 2).withEndAction(() -> { if (!open) v.setVisibility(GONE); }).start();
+                      }
+                  }
+                  pill.setVisibility(o ? GONE : VISIBLE);
+                  fp.setAlpha(o ? 0f : 1f);
+              }
+
+              private void showPicker() {
+                  hidePicker();
+                  picker = new LinearLayout(getContext());
+                  picker.setOrientation(LinearLayout.VERTICAL);
+                  picker.setPadding(px(14), px(14), px(14), px(14));
+                  picker.setClickable(true);
+                  GradientDrawable bg = new GradientDrawable();
+                  bg.setColor(0xEE1C1C1E);
+                  bg.setCornerRadius(28 * dp);
+                  picker.setBackground(bg);
+                  chips("Saat stili", Cfg.CLOCKS, "clock");
+                  chips("Yazı tipi", Cfg.FONTS, "font");
+                  chips("Renk", Cfg.COLORS, "color");
+                  TextView done = text(16, 0xFF3E91FF);
+                  done.setText("Bitti");
+                  done.setOnClickListener(v -> hidePicker());
+                  picker.addView(done, new LinearLayout.LayoutParams(-1, px(44)));
+                  addView(picker, new LayoutParams(screenW - px(24), -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+                  picker.setTranslationY(px(300));
+                  picker.animate().translationY(-px(40)).setDuration(300).start();
+              }
+
+              private void chips(String label, String[] items, String key) {
+                  TextView l = text(12, 0x99FFFFFF);
+                  l.setText(label);
+                  picker.addView(l);
+                  HorizontalScrollView scroll = new HorizontalScrollView(getContext());
+                  scroll.setOnTouchListener((v, e) -> { v.getParent().requestDisallowInterceptTouchEvent(true); return false; });
+                  LinearLayout row = new LinearLayout(getContext());
+                  for (int i = 0; i < items.length; i++) {
+                      boolean isColor = key.equals("color");
+                      String value = isColor ? items[i] : String.valueOf(i);
+                      TextView t = text(14, isColor ? Color.parseColor(items[i]) : 0xFFFFFFFF);
+                      t.setText(isColor ? "●" : items[i]);
+                      if (isColor) t.setTextSize(30);
+                      t.setPadding(px(12), px(8), px(12), px(8));
+                      t.setOnClickListener(v -> {
+                          Cfg.put(getContext(), key, value);
+                          clock.face = Cfg.font(getContext(), module);
+                          clock.invalidate();
+                      });
+                      row.addView(t);
+                  }
+                  scroll.addView(row);
+                  picker.addView(scroll);
+              }
+
+              private void hidePicker() {
+                  if (picker != null) removeView(picker);
+                  picker = null;
+              }
+
+              /** Dokunuşları tüketmeden izler. */
+              void observe(MotionEvent e) {
+                  float x = e.getRawX(), y = e.getRawY();
+                  int a = e.getActionMasked();
+                  if (bouncerVisible()) {
+                      fx.pull(x, 0);
+                      if (a == MotionEvent.ACTION_DOWN) key(x, y);
+                      return;
+                  }
+                  if (!shown || open || picker != null || !Cfg.on("liquid")) return;
+                  if (a == MotionEvent.ACTION_DOWN) {
+                      downY = y;
+                      pulling = y > screenH * 0.75f;
+                      if (Cfg.on("debug")) dump();
+                  } else if (a == MotionEvent.ACTION_MOVE && pulling) {
+                      fx.pull(x, downY - y);
+                  } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                      pulling = false;
+                      fx.release();
+                  }
+              }
+
+              private void key(float x, float y) {
+                  View[] hit = {null};
+                  walk(host, v -> {
+                      String n = name(v);
+                      boolean isKey = n.matches("key\\d|key_enter|delete_button|key_delete")
+                              || v.getClass().getSimpleName().contains("NumPad");
+                      int[] l = new int[2];
+                      v.getLocationOnScreen(l);
+                      if (isKey && v.isShown() && x >= l[0] && x < l[0] + v.getWidth() && y >= l[1] && y < l[1] + v.getHeight())
+                          hit[0] = v;
+                  });
+                  View v = hit[0];
+                  if (v == null) { fx.glow(x, y, px(34)); return; }
+                  int[] l = new int[2];
+                  v.getLocationOnScreen(l);
+                  fx.glow(l[0] + v.getWidth() / 2f, l[1] + v.getHeight() / 2f, Math.min(v.getWidth(), v.getHeight()) / 2f);
+                  String n = name(v);
+                  if (n.matches("key\\d")) typed++;
+                  else if (n.contains("delete")) typed = Math.max(0, typed - 1);
+                  if (Cfg.on("glow")) v.animate().scaleX(1.14f).scaleY(1.14f).setDuration(80)
+                          .withEndAction(() -> v.animate().scaleX(1).scaleY(1).setDuration(220).start()).start();
+              }
+
+              void wrongPassword() {
+                  float[] at = {screenW / 2f, screenH * 0.3f};
+                  walk(host, v -> {
+                      if (name(v).matches("pinEntry|passwordEntry|pin_entry|password_entry") && v.isShown()) {
+                          int[] l = new int[2];
+                          v.getLocationOnScreen(l);
+                          at[1] = l[1] + v.getHeight() / 2f;
+                      }
+                  });
+                  fx.wrong(typed > 0 ? Math.min(typed, 16) : 6, at[0], at[1]);
+                  typed = 0;
+              }
+          }
+          LOCKOS_EOF
+          mkdir -p app/src/main/java/com/lockos/glass
+          cat > app/src/main/java/com/lockos/glass/Store.java <<'LOCKOS_EOF'
+          package com.lockos.glass;
+
+          import android.content.*;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.*;
+          import java.io.*;
+
+          /** Ayarlar ve özel dosyalar; yalnızca uygulama ve SystemUI erişebilir. */
+          public class Store extends ContentProvider {
+              static SharedPreferences prefs(Context c) {
+                  return c.createDeviceProtectedStorageContext().getSharedPreferences("cfg", 0);
+              }
+              static File file(Context c, String name) {
+                  return new File(c.createDeviceProtectedStorageContext().getFilesDir(), name);
+              }
+              private void check() {
+                  String p = getCallingPackage();
+                  if (p != null && !p.equals("com.android.systemui") && !p.equals("com.lockos.glass"))
+                      throw new SecurityException("izin yok");
+              }
+              @Override public boolean onCreate() { return true; }
+              @Override public Bundle call(String method, String arg, Bundle extras) {
+                  check();
+                  Bundle out = new Bundle();
+                  if ("put".equals(method) && extras != null) {
+                      prefs(getContext()).edit().putString(arg, extras.getString("v")).apply();
+                  } else {
+                      for (java.util.Map.Entry<String, ?> e : prefs(getContext()).getAll().entrySet())
+                          out.putString(e.getKey(), String.valueOf(e.getValue()));
+                  }
+                  return out;
+              }
+              @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+                  check();
+                  String n = uri.getLastPathSegment();
+                  if (!"font".equals(n) && !"fp".equals(n)) throw new FileNotFoundException();
+                  return ParcelFileDescriptor.open(file(getContext(), n), ParcelFileDescriptor.MODE_READ_ONLY);
+              }
+              @Override public Cursor query(Uri u, String[] a, String b, String[] c, String d) { return null; }
+              @Override public String getType(Uri u) { return null; }
+              @Override public Uri insert(Uri u, ContentValues v) { return null; }
+              @Override public int delete(Uri u, String s, String[] a) { return 0; }
+              @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+          }
+          LOCKOS_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic.xml <<'LOCKOS_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#1677FF" android:pathData="M54,4a50,50 0,1 1,-0.1 0z"/>
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="7" android:pathData="M40,50v-9a14,14 0,0 1,28 0v9"/>
+              <path android:fillColor="#E6FFFFFF" android:pathData="M36,48h36a6,6 0,0 1,6 6v20a6,6 0,0 1,-6 6h-36a6,6 0,0 1,-6 -6v-20a6,6 0,0 1,6 -6z"/>
+          </vector>
+          LOCKOS_EOF
+          mkdir -p app/src/main/res/values-night
+          cat > app/src/main/res/values-night/v.xml <<'LOCKOS_EOF'
+          <resources><style name="App" parent="android:Theme.DeviceDefault.NoActionBar"/></resources>
+          LOCKOS_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/v.xml <<'LOCKOS_EOF'
+          <resources>
+              <string-array name="scope"><item>com.android.systemui</item></string-array>
+              <style name="App" parent="android:Theme.DeviceDefault.Light.NoActionBar"/>
+          </resources>
+          LOCKOS_EOF
+          cat > build.gradle <<'LOCKOS_EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          LOCKOS_EOF
+          cat > gradle.properties <<'LOCKOS_EOF'
+          org.gradle.jvmargs=-Xmx3g
+          LOCKOS_EOF
+          cat > settings.gradle <<'LOCKOS_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral(); maven { url 'https://api.xposed.info/' } }
+          }
+          rootProject.name = 'LockOSGlass'
+          include ':app'
+          LOCKOS_EOF
+          base64 -d > app/perm.p12 <<'LOCKOS_EOF'
+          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
+          AicQ
+          LOCKOS_EOF
+          mkdir -p app/src/main/assets
+          curl -fsSL --retry 3 -o app/src/main/assets/BebasNeue.ttf https://github.com/google/fonts/raw/main/ofl/bebasneue/BebasNeue-Regular.ttf
+          curl -fsSL --retry 3 -o app/src/main/assets/Anton.ttf https://github.com/google/fonts/raw/main/ofl/anton/Anton-Regular.ttf
+          curl -fsSL --retry 3 -o app/src/main/assets/Righteous.ttf https://github.com/google/fonts/raw/main/ofl/righteous/Righteous-Regular.ttf
+          curl -fsSL --retry 3 -o app/src/main/assets/Pacifico.ttf https://github.com/google/fonts/raw/main/ofl/pacifico/Pacifico-Regular.ttf
+          curl -fsSL --retry 3 -o app/src/main/assets/Lobster.ttf https://github.com/google/fonts/raw/main/ofl/lobster/Lobster-Regular.ttf
+          curl -fsSL --retry 3 -o app/src/main/assets/AbrilFatface.ttf https://github.com/google/fonts/raw/main/ofl/abrilfatface/AbrilFatface-Regular.ttf
+          curl -fsSL --retry 3 -o app/src/main/assets/DMSerifDisplay.ttf https://github.com/google/fonts/raw/main/ofl/dmserifdisplay/DMSerifDisplay-Regular.ttf
+          curl -fsSL --retry 3 -o app/src/main/assets/Monoton.ttf https://github.com/google/fonts/raw/main/ofl/monoton/Monoton-Regular.ttf
+          curl -fsSL --retry 3 -o app/src/main/assets/Audiowide.ttf https://github.com/google/fonts/raw/main/ofl/audiowide/Audiowide-Regular.ttf
+          curl -fsSL --retry 3 -o app/src/main/assets/PressStart2P.ttf https://github.com/google/fonts/raw/main/ofl/pressstart2p/PressStart2P-Regular.ttf
+      - name: APK derle
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+      - name: APK adlandır
+        run: cp app/build/outputs/apk/release/app-release.apk LockOSGlass.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LockOSGlass
+          path: LockOSGlass.apk
+      - name: Release yayınla
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v1.0.${{ github.run_number }}" LockOSGlass.apk --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "LockOS Glass v1.0.${{ github.run_number }}" --notes "Otomatik derleme"

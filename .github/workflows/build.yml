@@ -1,1220 +1,293 @@
-name: Build ColorOS 17 Lockscreen LSPosed Module (One UI 8.5 / 9.0)
-
-on:
-  push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
-  workflow_dispatch:
-
+name: ColorScreen
+on: [push, workflow_dispatch]
 permissions:
-  contents: read
-
-env:
-  APP_NAME: ColorOS17Lockscreen
-  APP_PACKAGE: com.coloros17.lockscreen.oneui
-  JAVA_VERSION: '17'
-  COMPILE_SDK: '36'
-  TARGET_SDK: '36'
-  MIN_SDK: '35'
-  BUILD_TOOLS_VERSION: '36.0.0'
-  GRADLE_VERSION: '8.10.2'
-  AGP_VERSION: '8.7.2'
-  KOTLIN_VERSION: '2.0.21'
-  # Kalıcı İmza (Permanent Signing) varsayılan alias/parola ayarları
-  # Önerilen: GitHub Repo -> Settings -> Secrets and variables -> Actions altında
-  # KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD değerlerini tanımlayın.
-  DEFAULT_KEY_ALIAS: coloros17_release_key
-  DEFAULT_STORE_PASS: ColorOS17PermanentKey!2026
-  DEFAULT_KEY_PASS: ColorOS17PermanentKey!2026
-
+  contents: write
 jobs:
-  build-signed-apk:
-    name: Build & Permanently Sign LSPosed APK
+  build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: ${{ env.JAVA_VERSION }}
-
-      - name: Install Android SDK components (API 36 / One UI 8.5 - 9.0)
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.9'}
+      - name: Kalici imza
         run: |
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
-          if [ -z "$SDKMANAGER" ]; then
-            SDKMANAGER="$(command -v sdkmanager || true)"
+          if [ ! -f signing.jks ]; then
+            keytool -genkeypair -keystore signing.jks -alias cs -keyalg RSA -keysize 2048 -validity 10000 -storepass colorscreen -keypass colorscreen -dname CN=ColorScreen
+            git config user.name ci && git config user.email ci@users.noreply.github.com
+            git add signing.jks && git commit -m "signing key [skip ci]" && git push
           fi
-          if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager not found under $SDK_ROOT"
-            exit 1
-          fi
-
-          echo "Using sdkmanager: $SDKMANAGER"
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platforms;android-${COMPILE_SDK}" "build-tools;${BUILD_TOOLS_VERSION}" "platform-tools"
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: ${{ env.GRADLE_VERSION }}
-
-      - name: Prepare Permanent Signing Keystore (Kalıcı İmza)
-        id: keystore
-        env:
-          SECRET_KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
-          SECRET_KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+      - name: Proje
         run: |
-          mkdir -p keystore
-          KS_PATH="$PWD/keystore/release.jks"
-          KS_PASS="${SECRET_KS_PASS:-$DEFAULT_STORE_PASS}"
-          K_ALIAS="${SECRET_KEY_ALIAS:-$DEFAULT_KEY_ALIAS}"
-          K_PASS="${SECRET_KEY_PASS:-$DEFAULT_KEY_PASS}"
-
-          if [ -n "$SECRET_KS_B64" ]; then
-            echo "Decoding permanent keystore from GitHub Secret KEYSTORE_BASE64..."
-            echo "$SECRET_KS_B64" | base64 --decode > "$KS_PATH"
-            echo "using_secret=true" >> "$GITHUB_OUTPUT"
-          elif [ -f "$KS_PATH" ]; then
-            echo "Using keystore committed in repository: keystore/release.jks"
-            echo "using_secret=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Generating new permanent release keystore (save it to Secrets to keep same signature forever)..."
-            keytool -genkeypair -v \
-              -storetype PKCS12 \
-              -keystore "$KS_PATH" \
-              -alias "$K_ALIAS" \
-              -keyalg RSA \
-              -keysize 4096 \
-              -validity 36500 \
-              -storepass "$KS_PASS" \
-              -keypass "$K_PASS" \
-              -dname "CN=ColorOS17 Lockscreen OneUI, OU=LSPosed, O=CustomMod, L=Istanbul, ST=Istanbul, C=TR"
-            echo "using_secret=false" >> "$GITHUB_OUTPUT"
-
-            # SHA-256 parmak izi ve GitHub Summary bilgisi
-            {
-              echo "### Kalıcı İmza (Permanent Keystore) Oluşturuldu"
-              echo "Bu derlemede yeni bir 4096-bit RSA imzalama anahtarı (100 yıl geçerli) üretildi."
-              echo "Gelecekteki tüm APK derlemelerinin aynı imzayla çıkması için:"
-              echo "1. Artifact olarak yüklenen \`permanent-keystore-backup\` dosyasını indirin."
-              echo "2. Dosyayı Base64'e çevirip GitHub repo ayarlarında **Settings → Secrets and variables → Actions** altına \`KEYSTORE_BASE64\` olarak ekleyin."
-              echo "3. Aynı yere \`KEYSTORE_PASSWORD\`, \`KEY_ALIAS\`, \`KEY_PASSWORD\` değerlerini de kaydedin."
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-          # Gradle signing için değerleri güvenli şekilde env'ye aktar
-          echo "KS_PATH=$KS_PATH" >> "$GITHUB_ENV"
-          echo "KS_PASS=$KS_PASS" >> "$GITHUB_ENV"
-          echo "K_ALIAS=$K_ALIAS" >> "$GITHUB_ENV"
-          echo "K_PASS=$K_PASS" >> "$GITHUB_ENV"
-
-          echo "Keystore certificate fingerprint:"
-          keytool -list -v -keystore "$KS_PATH" -alias "$K_ALIAS" -storepass "$KS_PASS" | grep -E "Alias name:|Valid from:|SHA256:|SHA1:" || true
-
-      - name: Scaffold LSPosed Module Project (if repo has no Android project yet)
-        run: |
-          if [ -f "app/build.gradle.kts" ] || [ -f "app/build.gradle" ]; then
-            echo "Existing Android project detected — skipping scaffold."
-            exit 0
-          fi
-
-          echo "No Android project found — scaffolding complete ColorOS 17 Lockscreen LSPosed module..."
-          mkdir -p app/src/main/assets/fonts
-          mkdir -p app/src/main/java/com/coloros17/lockscreen/oneui/hooks
-          mkdir -p app/src/main/java/com/coloros17/lockscreen/oneui/ui
-          mkdir -p app/src/main/java/com/coloros17/lockscreen/oneui/config
-          mkdir -p app/src/main/res/layout
-          mkdir -p app/src/main/res/values
-          mkdir -p app/src/main/res/drawable
-
-          cat << 'EOF' > settings.gradle.kts
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                  mavenCentral()
-                  maven { url = uri("https://api.xposed.info/") }
-              }
-          }
-          rootProject.name = "ColorOS17Lockscreen"
-          include(":app")
+          P=app/src/main/java/com/bricko/colorscreen
+          mkdir -p $P app/src/main/assets app/src/main/res/values
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral(); maven { url 'https://api.xposed.info/' } } }
+          include ':app'
           EOF
-
-          cat << 'EOF' > build.gradle.kts
-          plugins {
-              id("com.android.application") version "8.7.2" apply false
-              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
-          }
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
           EOF
-
-          cat << 'EOF' > gradle.properties
-          org.gradle.jvmargs=-Xmx3072m -Dfile.encoding=UTF-8
-          android.useAndroidX=true
-          kotlin.code.style=official
-          android.nonTransitiveRClass=true
-          EOF
-
-          cat << 'EOF' > app/build.gradle.kts
-          plugins {
-              id("com.android.application")
-              id("org.jetbrains.kotlin.android")
-          }
-
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
           android {
-              namespace = "com.coloros17.lockscreen.oneui"
-              compileSdk = 36
-
-              defaultConfig {
-                  applicationId = "com.coloros17.lockscreen.oneui"
-                  minSdk = 35
-                  targetSdk = 36
-                  versionCode = 1
-                  versionName = "1.0.0-oneui85"
-              }
-
-              signingConfigs {
-                  create("permanent") {
-                      val ksFile = System.getenv("KS_PATH")?.let { file(it) }
-                      if (ksFile != null && ksFile.exists()) {
-                          storeFile = ksFile
-                          storePassword = System.getenv("KS_PASS")
-                          keyAlias = System.getenv("K_ALIAS")
-                          keyPassword = System.getenv("K_PASS")
-                          enableV1Signing = true
-                          enableV2Signing = true
-                          enableV3Signing = true
-                          enableV4Signing = true
-                      }
-                  }
-              }
-
-              buildTypes {
-                  release {
-                      isMinifyEnabled = false
-                      isShrinkResources = false
-                      signingConfig = signingConfigs.getByName("permanent")
-                      proguardFiles(
-                          getDefaultProguardFile("proguard-android-optimize.txt"),
-                          "proguard-rules.pro"
-                      )
-                  }
-                  debug {
-                      signingConfig = signingConfigs.getByName("permanent")
-                  }
-              }
-
-              compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
-              }
-
-              kotlinOptions {
-                  jvmTarget = "17"
-              }
+            namespace 'com.bricko.colorscreen'
+            compileSdk 35
+            defaultConfig { applicationId 'com.bricko.colorscreen'; minSdk 34; targetSdk 35; versionCode 1; versionName '1.0' }
+            signingConfigs { cs { storeFile rootProject.file('signing.jks'); storePassword 'colorscreen'; keyAlias 'cs'; keyPassword 'colorscreen' } }
+            buildTypes { release { signingConfig signingConfigs.cs } }
+            lint { checkReleaseBuilds false }
           }
-
-          dependencies {
-              compileOnly("de.robv.android.xposed:api:82")
-              implementation("androidx.core:core-ktx:1.15.0")
-              implementation("androidx.appcompat:appcompat:1.7.0")
-              implementation("com.google.android.material:material:1.12.0")
-              implementation("androidx.recyclerview:recyclerview:1.3.2")
-          }
+          dependencies { compileOnly 'de.robv.android.xposed:api:82' }
           EOF
-
-          touch app/proguard-rules.pro
-
-          cat << 'EOF' > app/src/main/assets/xposed_init
-          com.coloros17.lockscreen.oneui.hooks.ColorOSLockscreenHook
-          EOF
-
-          cat << 'EOF' > app/src/main/res/values/arrays.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string-array name="xposedscope">
-                  <item>com.android.systemui</item>
-              </string-array>
-
-              <string-array name="preset_fonts">
-                  <item>Inter</item>
-                  <item>Poppins</item>
-                  <item>Outfit</item>
-                  <item>Plus Jakarta Sans</item>
-                  <item>Space Grotesk</item>
-                  <item>Manrope</item>
-                  <item>DM Sans</item>
-                  <item>Montserrat</item>
-                  <item>JetBrains Mono</item>
-                  <item>Nunito</item>
-              </string-array>
-
-              <string-array name="animation_profiles">
-                  <item>ColorOS 17 Spring</item>
-                  <item>Fluid Refraction Glass</item>
-                  <item>Minimal Snappy</item>
-                  <item>Cinematic Smooth</item>
-              </string-array>
-
-              <string-array name="clock_styles">
-                  <item>ColorOS Rounded Bold</item>
-                  <item>Glass Capsule</item>
-                  <item>Minimal Editorial</item>
-                  <item>Stacked Neon</item>
-              </string-array>
-          </resources>
-          EOF
-
-          cat << 'EOF' > app/src/main/res/values/colors.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <color name="oneui_bg">#F2F2F7</color>
-              <color name="oneui_bg_dark">#010101</color>
-              <color name="oneui_card">#FFFFFF</color>
-              <color name="oneui_card_dark">#1C1C1E</color>
-              <color name="oneui_accent">#0381FE</color>
-              <color name="oneui_text_primary">#111111</color>
-              <color name="oneui_text_secondary">#6B6B70</color>
-              <color name="oneui_divider">#E5E5EA</color>
-          </resources>
-          EOF
-
-          cat << 'EOF' > app/src/main/res/values/styles.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <style name="Theme.OneUI.ColorOSMod" parent="Theme.Material3.DayNight.NoActionBar">
-                  <item name="colorPrimary">@color/oneui_accent</item>
-                  <item name="colorSecondary">@color/oneui_accent</item>
-                  <item name="android:windowBackground">@color/oneui_bg</item>
-                  <item name="android:statusBarColor">@android:color/transparent</item>
-                  <item name="android:navigationBarColor">@android:color/transparent</item>
-                  <item name="android:windowLightStatusBar">true</item>
-              </style>
-          </resources>
-          EOF
-
-          cat << 'EOF' > app/src/main/res/drawable/oneui_card_bg.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
-              <solid android:color="@color/oneui_card" />
-              <corners android:radius="26dp" />
-          </shape>
-          EOF
-
-          cat << 'EOF' > app/src/main/AndroidManifest.xml
-          <?xml version="1.0" encoding="utf-8"?>
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
-              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-
-              <application
-                  android:allowBackup="true"
-                  android:label="ColorOS 17 Lockscreen"
-                  android:supportsRtl="true"
-                  android:theme="@style/Theme.OneUI.ColorOSMod">
-
-                  <meta-data
-                      android:name="xposedmodule"
-                      android:value="true" />
-                  <meta-data
-                      android:name="xposeddescription"
-                      android:value="One UI 8.5 / 9.0 için ColorOS 17 kilit ekranı, refraction glass, glow PIN, düşen şifre animasyonu ve Now Bar müzik oynatıcı." />
-                  <meta-data
-                      android:name="xposedminversion"
-                      android:value="82" />
-                  <meta-data
-                      android:name="xposedsharedprefs"
-                      android:value="true" />
-                  <meta-data
-                      android:name="xposedscope"
-                      android:resource="@array/xposedscope" />
-
-                  <activity
-                      android:name=".ui.SettingsActivity"
-                      android:exported="true"
-                      android:theme="@style/Theme.OneUI.ColorOSMod">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-              </application>
+            <application android:label="ColorScreen" android:theme="@android:style/Theme.DeviceDefault.DayNight">
+              <meta-data android:name="xposedmodule" android:value="true"/>
+              <meta-data android:name="xposeddescription" android:value="ColorOS tarzi kilit ekrani"/>
+              <meta-data android:name="xposedminversion" android:value="93"/>
+              <meta-data android:name="xposedscope" android:resource="@array/scope"/>
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <provider android:name=".P" android:authorities="com.bricko.colorscreen" android:exported="true" android:directBootAware="true"/>
+            </application>
           </manifest>
           EOF
-
-          cat << 'EOF' > app/src/main/java/com/coloros17/lockscreen/oneui/config/ModPrefs.kt
-          package com.coloros17.lockscreen.oneui.config
-
-          import android.content.Context
-          import android.content.SharedPreferences
-
-          object ModPrefs {
-              const val PREF_NAME = "coloros17_lockscreen_prefs"
-
-              const val KEY_ENABLE_MODULE = "enable_module"
-              const val KEY_OVERLAY_MODE = "overlay_replace_stock"
-              const val KEY_PIN_GLOW = "pin_button_glow"
-              const val KEY_PIN_FALL_ANIM = "wrong_password_fall_anim"
-              const val KEY_LIQUID_PULL = "liquid_pull_effect"
-              const val KEY_REFRACTION_GLASS = "refraction_glass"
-              const val KEY_REFRACTION_STRENGTH = "refraction_strength"
-              const val KEY_CLOCK_LONG_PRESS = "clock_style_long_press"
-              const val KEY_CLOCK_STYLE_INDEX = "clock_style_index"
-              const val KEY_SELECTED_FONT = "selected_font"
-              const val KEY_CUSTOM_FONT_PATH = "custom_font_path"
-              const val KEY_ANIMATION_PROFILE = "animation_profile"
-              const val KEY_FP_CUSTOM_ICON = "fingerprint_custom_icon"
-              const val KEY_FP_ICON_PATH = "fingerprint_icon_path"
-              const val KEY_NOWBAR_GLOW = "nowbar_music_glow"
-              const val KEY_NOWBAR_EXPANDED_PLAYER = "nowbar_expanded_player"
-              const val KEY_CLOCK_SHIFT_ANIM = "clock_shift_on_player"
-
-              val BUNDLED_FONTS = listOf(
-                  "Inter.ttf",
-                  "Poppins.ttf",
-                  "Outfit.ttf",
-                  "PlusJakartaSans.ttf",
-                  "SpaceGrotesk.ttf",
-                  "Manrope.ttf",
-                  "DMSans.ttf",
-                  "Montserrat.ttf",
-                  "JetBrainsMono.ttf",
-                  "Nunito.ttf"
-              )
-
-              @Suppress("DEPRECATION")
-              fun getWorldReadablePrefs(context: Context): SharedPreferences {
-                  return try {
-                      context.getSharedPreferences(PREF_NAME, Context.MODE_WORLD_READABLE)
-                  } catch (_: SecurityException) {
-                      context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-                  }
-              }
+          echo '<resources><string-array name="scope"><item>com.android.systemui</item></string-array></resources>' > app/src/main/res/values/a.xml
+          echo 'com.bricko.colorscreen.Hook' > app/src/main/assets/xposed_init
+          cat > $P/P.java <<'EOF'
+          package com.bricko.colorscreen;
+          import android.content.*; import android.database.Cursor; import android.net.Uri; import android.os.*;
+          import java.io.*; import java.util.Map;
+          public class P extends ContentProvider {
+            static SharedPreferences sp(Context c){ return c.createDeviceProtectedStorageContext().getSharedPreferences("cs",0); }
+            static File font(Context c){ return new File(c.createDeviceProtectedStorageContext().getFilesDir(),"font"); }
+            boolean ok(){ String c=getCallingPackage(); return "com.android.systemui".equals(c)||getContext().getPackageName().equals(c); }
+            public Bundle call(String m,String a,Bundle x){
+              if(!ok()) return null;
+              if("font".equals(m)) sp(getContext()).edit().putInt("font",Integer.parseInt(a)).apply();
+              Bundle b=new Bundle();
+              for(Map.Entry<String,?> e:sp(getContext()).getAll().entrySet()) b.putString(e.getKey(),String.valueOf(e.getValue()));
+              return b;
+            }
+            public ParcelFileDescriptor openFile(Uri u,String m) throws FileNotFoundException {
+              if(!ok()) throw new SecurityException();
+              return ParcelFileDescriptor.open(font(getContext()),ParcelFileDescriptor.MODE_READ_ONLY);
+            }
+            public boolean onCreate(){return true;}
+            public Cursor query(Uri u,String[] a,String b,String[] c,String d){return null;}
+            public String getType(Uri u){return null;}
+            public Uri insert(Uri u,ContentValues v){return null;}
+            public int delete(Uri u,String s,String[] a){return 0;}
+            public int update(Uri u,ContentValues v,String s,String[] a){return 0;}
           }
           EOF
-
-          cat << 'EOF' > app/src/main/java/com/coloros17/lockscreen/oneui/hooks/ColorOSLockscreenHook.kt
-          package com.coloros17.lockscreen.oneui.hooks
-
-          import android.animation.AnimatorSet
-          import android.animation.ObjectAnimator
-          import android.animation.ValueAnimator
-          import android.graphics.Color
-          import android.graphics.Paint
-          import android.graphics.RenderEffect
-          import android.graphics.RuntimeShader
-          import android.graphics.Shader
-          import android.graphics.Typeface
-          import android.graphics.drawable.GradientDrawable
-          import android.graphics.drawable.LayerDrawable
-          import android.os.Build
-          import android.view.Gravity
-          import android.view.MotionEvent
-          import android.view.View
-          import android.view.ViewGroup
-          import android.view.animation.AccelerateInterpolator
-          import android.view.animation.OvershootInterpolator
-          import android.widget.FrameLayout
-          import android.widget.ImageView
-          import android.widget.LinearLayout
-          import android.widget.SeekBar
-          import android.widget.TextView
-          import com.coloros17.lockscreen.oneui.config.ModPrefs
-          import de.robv.android.xposed.IXposedHookLoadPackage
-          import de.robv.android.xposed.XC_MethodHook
-          import de.robv.android.xposed.XSharedPreferences
-          import de.robv.android.xposed.XposedBridge
-          import de.robv.android.xposed.XposedHelpers
-          import de.robv.android.xposed.callbacks.XC_LoadPackage
-          import java.io.File
-          import kotlin.math.cos
-          import kotlin.math.sin
-          import kotlin.random.Random
-
-          class ColorOSLockscreenHook : IXposedHookLoadPackage {
-
-              private val prefs by lazy {
-                  XSharedPreferences("com.coloros17.lockscreen.oneui", ModPrefs.PREF_NAME).apply {
-                      makeWorldReadable()
-                  }
-              }
-
-              private var isNowPlayingExpanded = false
-
-              override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
-                  if (lpparam.packageName != "com.android.systemui") return
-
-                  prefs.reload()
-                  if (!prefs.getBoolean(ModPrefs.KEY_ENABLE_MODULE, true)) return
-
-                  XposedBridge.log("[ColorOS17] Hooked SystemUI for One UI 8.5 / 9.0 (SDK ${Build.VERSION.SDK_INT})")
-
-                  hookKeyguardPinButtons(lpparam.classLoader)
-                  hookWrongPasswordFall(lpparam.classLoader)
-                  hookLockscreenClockAndLongPress(lpparam.classLoader)
-                  hookLiquidPullAndRefraction(lpparam.classLoader)
-                  hookFingerprintIcon(lpparam.classLoader)
-                  hookNowBarMusicPlayer(lpparam.classLoader)
-              }
-
-              private fun loadActiveTypeface(view: View): Typeface? {
-                  prefs.reload()
-                  val customPath = prefs.getString(ModPrefs.KEY_CUSTOM_FONT_PATH, null)
-                  if (!customPath.isNullOrBlank()) {
-                      val file = File(customPath)
-                      if (file.exists()) {
-                          return runCatching { Typeface.createFromFile(file) }.getOrNull()
-                      }
-                  }
-                  val fontName = prefs.getString(ModPrefs.KEY_SELECTED_FONT, "Inter.ttf") ?: "Inter.ttf"
-                  return runCatching {
-                      val modCtx = view.context.createPackageContext("com.coloros17.lockscreen.oneui", 0)
-                      Typeface.createFromAsset(modCtx.assets, "fonts/$fontName")
-                  }.getOrNull()
-              }
-
-              private fun applyRefractionGlass(view: View, blurRadius: Float) {
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                      view.setRenderEffect(
-                          RenderEffect.createBlurEffect(blurRadius, blurRadius, Shader.TileMode.CLAMP)
-                      )
-                  }
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                      val shaderSrc = """
-                          uniform shader content;
-                          uniform float strength;
-                          half4 main(float2 coord) {
-                              float2 offset = float2(sin(coord.y * 0.03), cos(coord.x * 0.03)) * strength;
-                              return content.eval(coord + offset);
-                          }
-                      """.trimIndent()
-                      runCatching {
-                          val shader = RuntimeShader(shaderSrc)
-                          shader.setFloatUniform("strength", (blurRadius * 0.06f).coerceIn(0.4f, 3.0f))
-                          val refract = RenderEffect.createRuntimeShaderEffect(shader, "content")
-                          val blur = RenderEffect.createBlurEffect(blurRadius, blurRadius, Shader.TileMode.CLAMP)
-                          view.setRenderEffect(RenderEffect.createChainEffect(refract, blur))
-                      }
-                  }
-              }
-
-              private fun createGlassButtonDrawable(glow: Boolean): GradientDrawable {
-                  return GradientDrawable().apply {
-                      shape = GradientDrawable.OVAL
-                      if (glow) {
-                          gradientType = GradientDrawable.RADIAL_GRADIENT
-                          gradientRadius = 110f
-                          colors = intArrayOf(
-                              Color.argb(215, 255, 255, 255),
-                              Color.argb(120, 225, 240, 255),
-                              Color.argb(55, 255, 255, 255)
-                          )
-                          setStroke(3, Color.argb(210, 255, 255, 255))
-                      } else {
-                          setColor(Color.argb(58, 255, 255, 255))
-                          setStroke(2, Color.argb(95, 255, 255, 255))
-                      }
-                  }
-              }
-
-              private fun hookKeyguardPinButtons(classLoader: ClassLoader) {
-                  val candidates = listOf(
-                      "com.android.keyguard.NumPadKey",
-                      "com.android.keyguard.SecNumPadKey"
-                  )
-                  for (clsName in candidates) {
-                      runCatching {
-                          XposedHelpers.findAndHookMethod(
-                              clsName,
-                              classLoader,
-                              "onTouchEvent",
-                              MotionEvent::class.java,
-                              object : XC_MethodHook() {
-                                  override fun beforeHookedMethod(param: MethodHookParam) {
-                                      prefs.reload()
-                                      if (!prefs.getBoolean(ModPrefs.KEY_PIN_GLOW, true)) return
-                                      val view = param.thisObject as? View ?: return
-                                      val event = param.args[0] as? MotionEvent ?: return
-                                      when (event.actionMasked) {
-                                          MotionEvent.ACTION_DOWN -> {
-                                              view.background = createGlassButtonDrawable(glow = true)
-                                              view.animate().scaleX(1.08f).scaleY(1.08f).setDuration(90).start()
-                                              if (prefs.getBoolean(ModPrefs.KEY_REFRACTION_GLASS, true)) {
-                                                  applyRefractionGlass(view, prefs.getInt(ModPrefs.KEY_REFRACTION_STRENGTH, 24).toFloat())
-                                              }
-                                          }
-                                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                                              view.background = createGlassButtonDrawable(glow = false)
-                                              view.animate()
-                                                  .scaleX(1f).scaleY(1f)
-                                                  .setInterpolator(OvershootInterpolator(1.6f))
-                                                  .setDuration(220)
-                                                  .start()
-                                          }
-                                      }
-                                  }
-                              }
-                          )
-                      }
-                  }
-              }
-
-              private fun hookWrongPasswordFall(classLoader: ClassLoader) {
-                  val candidates = listOf(
-                      "com.android.keyguard.PasswordTextView",
-                      "com.android.keyguard.SecPasswordTextView",
-                      "com.android.keyguard.KeyguardPinBasedInputViewController"
-                  )
-                  for (clsName in candidates) {
-                      runCatching {
-                          XposedHelpers.findAndHookMethod(
-                              clsName,
-                              classLoader,
-                              "reset",
-                              Boolean::class.javaPrimitiveType,
-                              Boolean::class.javaPrimitiveType,
-                              object : XC_MethodHook() {
-                                  override fun beforeHookedMethod(param: MethodHookParam) {
-                                      prefs.reload()
-                                      if (!prefs.getBoolean(ModPrefs.KEY_PIN_FALL_ANIM, true)) return
-                                      val obj = param.thisObject
-                                      val targetView = obj as? View ?: return
-                                      val parent = targetView as? ViewGroup
-                                      if (parent != null && parent.childCount > 0) {
-                                          for (i in 0 until parent.childCount) {
-                                              val dot = parent.getChildAt(i)
-                                              val fallY = ObjectAnimator.ofFloat(dot, View.TRANSLATION_Y, 0f, 180f + i * 18f)
-                                              val driftX = ObjectAnimator.ofFloat(dot, View.TRANSLATION_X, 0f, (Random.nextFloat() - 0.5f) * 70f)
-                                              val rotate = ObjectAnimator.ofFloat(dot, View.ROTATION, 0f, (Random.nextFloat() - 0.5f) * 90f)
-                                              val fade = ObjectAnimator.ofFloat(dot, View.ALPHA, 1f, 0f)
-                                              AnimatorSet().apply {
-                                                  playTogether(fallY, driftX, rotate, fade)
-                                                  duration = 460L
-                                                  startDelay = (i * 35L)
-                                                  interpolator = AccelerateInterpolator(1.9f)
-                                                  start()
-                                              }
-                                          }
-                                      } else {
-                                          targetView.animate()
-                                              .translationY(160f)
-                                              .alpha(0f)
-                                              .setDuration(420L)
-                                              .setInterpolator(AccelerateInterpolator(2f))
-                                              .withEndAction {
-                                                  targetView.translationY = 0f
-                                                  targetView.alpha = 1f
-                                              }
-                                              .start()
-                                      }
-                                  }
-                              }
-                          )
-                      }
-                  }
-              }
-
-              private fun hookLockscreenClockAndLongPress(classLoader: ClassLoader) {
-                  val clockClasses = listOf(
-                      "com.android.systemui.statusbar.phone.KeyguardClockPositionAlgorithm",
-                      "com.samsung.android.clockpack.plugins.clock.ClockView",
-                      "com.android.keyguard.KeyguardClockSwitch"
-                  )
-                  for (clsName in clockClasses) {
-                      runCatching {
-                          XposedHelpers.findAndHookMethod(
-                              clsName,
-                              classLoader,
-                              "onAttachedToWindow",
-                              object : XC_MethodHook() {
-                                  override fun afterHookedMethod(param: MethodHookParam) {
-                                      val view = param.thisObject as? View ?: return
-                                      applyFontRecursively(view, loadActiveTypeface(view))
-
-                                      if (prefs.getBoolean(ModPrefs.KEY_CLOCK_LONG_PRESS, true)) {
-                                          view.setOnLongClickListener {
-                                              val nextStyle = (prefs.getInt(ModPrefs.KEY_CLOCK_STYLE_INDEX, 0) + 1) % 4
-                                              view.animate()
-                                                  .scaleX(0.92f).scaleY(0.92f).alpha(0.6f)
-                                                  .setDuration(140)
-                                                  .withEndAction {
-                                                      view.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(240).start()
-                                                  }.start()
-                                              XposedBridge.log("[ColorOS17] Clock style switched via long-press -> style #$nextStyle")
-                                              true
-                                          }
-                                      }
-                                  }
-                              }
-                          )
-                      }
-                  }
-              }
-
-              private fun applyFontRecursively(view: View, typeface: Typeface?) {
-                  if (typeface == null) return
-                  if (view is TextView) {
-                      view.typeface = typeface
-                  } else if (view is ViewGroup) {
-                      for (i in 0 until view.childCount) {
-                          applyFontRecursively(view.getChildAt(i), typeface)
-                      }
-                  }
-              }
-
-              private fun hookLiquidPullAndRefraction(classLoader: ClassLoader) {
-                  runCatching {
-                      XposedHelpers.findAndHookMethod(
-                          "com.android.systemui.shade.NotificationPanelViewController",
-                          classLoader,
-                          "onTouchEvent",
-                          MotionEvent::class.java,
-                          object : XC_MethodHook() {
-                              override fun afterHookedMethod(param: MethodHookParam) {
-                                  prefs.reload()
-                                  if (!prefs.getBoolean(ModPrefs.KEY_LIQUID_PULL, true)) return
-                                  val event = param.args[0] as? MotionEvent ?: return
-                                  if (event.actionMasked == MotionEvent.ACTION_MOVE) {
-                                      val view = runCatching {
-                                          XposedHelpers.getObjectField(param.thisObject, "mView") as? View
-                                      }.getOrNull() ?: return
-                                      val stretch = (event.y / view.height.coerceAtLeast(1)).coerceIn(0f, 0.04f)
-                                      view.scaleY = 1f + stretch
-                                      if (prefs.getBoolean(ModPrefs.KEY_REFRACTION_GLASS, true)) {
-                                          val strength = (stretch * 600f).coerceIn(4f, 28f)
-                                          applyRefractionGlass(view, strength)
-                                      }
-                                  } else if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-                                      val view = runCatching {
-                                          XposedHelpers.getObjectField(param.thisObject, "mView") as? View
-                                      }.getOrNull() ?: return
-                                      view.animate()
-                                          .scaleY(1f)
-                                          .setInterpolator(OvershootInterpolator(1.3f))
-                                          .setDuration(280)
-                                          .start()
-                                  }
-                              }
-                          }
-                      )
-                  }
-              }
-
-              private fun hookFingerprintIcon(classLoader: ClassLoader) {
-                  val fpClasses = listOf(
-                      "com.android.systemui.biometrics.UdfpsKeyguardView",
-                      "com.samsung.android.systemui.biometrics.SemUdfpsKeyguardView"
-                  )
-                  for (clsName in fpClasses) {
-                      runCatching {
-                          XposedHelpers.findAndHookMethod(
-                              clsName,
-                              classLoader,
-                              "onFinishInflate",
-                              object : XC_MethodHook() {
-                                  override fun afterHookedMethod(param: MethodHookParam) {
-                                      prefs.reload()
-                                      if (!prefs.getBoolean(ModPrefs.KEY_FP_CUSTOM_ICON, false)) return
-                                      val path = prefs.getString(ModPrefs.KEY_FP_ICON_PATH, null) ?: return
-                                      val file = File(path)
-                                      if (!file.exists()) return
-                                      val view = param.thisObject as? ViewGroup ?: return
-                                      val bitmap = android.graphics.BitmapFactory.decodeFile(file.absolutePath) ?: return
-                                      findFirstImageView(view)?.setImageBitmap(bitmap)
-                                  }
-                              }
-                          )
-                      }
-                  }
-              }
-
-              private fun findFirstImageView(group: ViewGroup): ImageView? {
-                  for (i in 0 until group.childCount) {
-                      val child = group.getChildAt(i)
-                      if (child is ImageView) return child
-                      if (child is ViewGroup) {
-                          val nested = findFirstImageView(child)
-                          if (nested != null) return nested
-                      }
-                  }
-                  return null
-              }
-
-              private fun hookNowBarMusicPlayer(classLoader: ClassLoader) {
-                  val nowBarCandidates = listOf(
-                      "com.android.systemui.statusbar.notification.nowbar.NowBarController",
-                      "com.samsung.android.systemui.nowbar.NowBarMusicView"
-                  )
-                  for (clsName in nowBarCandidates) {
-                      runCatching {
-                          XposedHelpers.findAndHookMethod(
-                              clsName,
-                              classLoader,
-                              "onAttachedToWindow",
-                              object : XC_MethodHook() {
-                                  override fun afterHookedMethod(param: MethodHookParam) {
-                                      prefs.reload()
-                                      val barView = param.thisObject as? View ?: return
-                                      if (prefs.getBoolean(ModPrefs.KEY_NOWBAR_GLOW, true)) {
-                                          val glowDrawable = GradientDrawable(
-                                              GradientDrawable.Orientation.LEFT_RIGHT,
-                                              intArrayOf(
-                                                  Color.argb(145, 0, 168, 255),
-                                                  Color.argb(165, 130, 110, 255),
-                                                  Color.argb(145, 0, 210, 255)
-                                              )
-                                          ).apply {
-                                              cornerRadius = 999f
-                                              setStroke(3, Color.argb(200, 255, 255, 255))
-                                          }
-                                          barView.background = glowDrawable
-                                      }
-                                      if (prefs.getBoolean(ModPrefs.KEY_NOWBAR_EXPANDED_PLAYER, true)) {
-                                          barView.setOnClickListener {
-                                              toggleExpandedGlassPlayer(barView)
-                                          }
-                                      }
-                                  }
-                              }
-                          )
-                      }
-                  }
-              }
-
-              private fun toggleExpandedGlassPlayer(anchor: View) {
-                  val root = anchor.rootView as? ViewGroup ?: return
-                  val tag = "coloros17_expanded_player_overlay"
-                  val existing = root.findViewWithTag<View>(tag)
-                  val shiftClock = prefs.getBoolean(ModPrefs.KEY_CLOCK_SHIFT_ANIM, true)
-
-                  if (existing != null) {
-                      isNowPlayingExpanded = false
-                      existing.animate().alpha(0f).scaleX(0.9f).scaleY(0.9f).setDuration(240)
-                          .withEndAction { root.removeView(existing) }
-                          .start()
-                      if (shiftClock) animateClockShift(root, 0f)
-                      return
-                  }
-
-                  isNowPlayingExpanded = true
-                  if (shiftClock) animateClockShift(root, -220f)
-
-                  val overlay = LinearLayout(anchor.context).apply {
-                      this.tag = tag
-                      orientation = LinearLayout.VERTICAL
-                      gravity = Gravity.CENTER
-                      setPadding(48, 48, 48, 48)
-                      alpha = 0f
-                      scaleX = 0.92f
-                      scaleY = 0.92f
-
-                      val albumCard = FrameLayout(context).apply {
-                          background = GradientDrawable().apply {
-                              cornerRadius = 64f
-                              setColor(Color.argb(220, 12, 132, 224))
-                          }
-                          layoutParams = LinearLayout.LayoutParams(
-                              LinearLayout.LayoutParams.MATCH_PARENT, 760
-                          ).apply { bottomMargin = 42 }
-                      }
-
-                      val playerCard = LinearLayout(context).apply {
-                          orientation = LinearLayout.VERTICAL
-                          setPadding(48, 36, 48, 36)
-                          background = GradientDrawable().apply {
-                              cornerRadius = 68f
-                              setColor(Color.argb(115, 255, 255, 255))
-                              setStroke(2, Color.argb(130, 255, 255, 255))
-                          }
-                          if (prefs.getBoolean(ModPrefs.KEY_REFRACTION_GLASS, true)) {
-                              applyRefractionGlass(this, 18f)
-                          }
-                          val title = TextView(context).apply {
-                              text = "Now Playing"
-                              textSize = 18f
-                              setTextColor(Color.WHITE)
-                              gravity = Gravity.CENTER
-                              typeface = loadActiveTypeface(this)
-                          }
-                          val seek = SeekBar(context).apply {
-                              max = 100
-                              progress = 20
-                          }
-                          addView(title)
-                          addView(seek)
-                      }
-
-                      addView(albumCard)
-                      addView(playerCard)
-                      setOnClickListener { toggleExpandedGlassPlayer(anchor) }
-                  }
-
-                  root.addView(overlay, FrameLayout.LayoutParams(
-                      FrameLayout.LayoutParams.MATCH_PARENT,
-                      FrameLayout.LayoutParams.MATCH_PARENT
-                  ))
-                  overlay.animate()
-                      .alpha(1f).scaleX(1f).scaleY(1f)
-                      .setInterpolator(OvershootInterpolator(1.08f))
-                      .setDuration(320)
-                      .start()
-              }
-
-              private fun animateClockShift(root: ViewGroup, targetTranslationY: Float) {
-                  val clock = root.findViewWithTag<View>("keyguard_clock_view")
-                      ?: findByClassName(root, "Clock")
-                      ?: return
-                  ValueAnimator.ofFloat(clock.translationY, targetTranslationY).apply {
-                      duration = 320L
-                      interpolator = OvershootInterpolator(0.9f)
-                      addUpdateListener { clock.translationY = it.animatedValue as Float }
-                      start()
-                  }
-              }
-
-              private fun findByClassName(group: ViewGroup, part: String): View? {
-                  for (i in 0 until group.childCount) {
-                      val child = group.getChildAt(i)
-                      if (child.javaClass.simpleName.contains(part, ignoreCase = true)) return child
-                      if (child is ViewGroup) {
-                          val nested = findByClassName(child, part)
-                          if (nested != null) return nested
-                      }
-                  }
-                  return null
-              }
+          cat > $P/Main.java <<'EOF'
+          package com.bricko.colorscreen;
+          import android.app.*; import android.content.*; import android.os.Bundle; import android.view.*; import android.widget.*;
+          import android.graphics.Typeface; import android.graphics.drawable.GradientDrawable;
+          import java.io.*; import java.nio.file.*;
+          public class Main extends Activity {
+            static final String[] FONTS={"One UI","İnce","Hafif","Kalın","Dar","Serif","Mono","Serif Mono","Casual","El yazısı","Özel dosya"};
+            SharedPreferences s; LinearLayout root,card; boolean dark;
+            int dp(int v){return (int)(v*getResources().getDisplayMetrics().density);}
+            public void onCreate(Bundle b){
+              super.onCreate(b); if(getActionBar()!=null)getActionBar().hide(); s=P.sp(this);
+              dark=(getResources().getConfiguration().uiMode&48)==32;
+              root=new LinearLayout(this); root.setOrientation(1); root.setPadding(dp(14),dp(90),dp(14),dp(40));
+              ScrollView v=new ScrollView(this); v.addView(root); v.setBackgroundColor(dark?0xff000000:0xfff2f2f7); setContentView(v);
+              TextView t=text("ColorScreen",36); t.setPadding(dp(12),0,0,dp(50)); root.addView(t);
+              group("Kilit ekranı"); sw("on","Modül açık",1); sw("hide","Stok görünümleri gizle",1); edit(); sw("dump","Tanılama logu",0);
+              group("Saat"); pick("font","Yazı tipi",FONTS,0); button("TTF / OTF seç");
+              slide("size","Boyut",96,160); slide("clockY","Dikey konum (%)",9,40);
+              pick("color","Renk",new String[]{"Beyaz","Mavi","Pembe","Yeşil","Sarı"},0);
+              pick("anim","Giriş animasyonu",new String[]{"Solma","Kayma","Yakınlaşma"},1);
+              group("Şifre efektleri"); sw("glow","Dokunma parlaması",1); sw("drop","Hatalı şifrede düşme",1);
+              slide("dots","Nokta sayısı",6,12); slide("dotY","Nokta konumu (%)",22,60);
+              group("Müzik"); sw("music","Now bar oynatıcı",1); sw("musicGlow","Parlama",1);
+            }
+            TextView text(String x,int sz){TextView t=new TextView(this);t.setText(x);t.setTextSize(sz);t.setTextColor(dark?-1:0xff111111);return t;}
+            void group(String n){
+              TextView h=text(n,14); h.setAlpha(.6f); h.setPadding(dp(20),dp(14),0,dp(6)); root.addView(h);
+              card=new LinearLayout(this); card.setOrientation(1); card.setPadding(dp(20),dp(6),dp(20),dp(6));
+              GradientDrawable g=new GradientDrawable(); g.setColor(dark?0xff171719:-1); g.setCornerRadius(dp(26)); card.setBackground(g); root.addView(card);
+            }
+            void sw(String k,String n,int d){
+              Switch w=new Switch(this); w.setText(n); w.setTextSize(17); w.setMinHeight(dp(56)); w.setChecked(s.getInt(k,d)==1);
+              w.setOnCheckedChangeListener((a,c)->s.edit().putInt(k,c?1:0).apply()); card.addView(w);
+            }
+            void slide(String k,String n,int d,int max){
+              TextView t=text(n+": "+s.getInt(k,d),17); t.setPadding(0,dp(12),0,0); card.addView(t);
+              SeekBar b=new SeekBar(this); b.setMax(max); b.setMin(1); b.setProgress(s.getInt(k,d)); b.setMinimumHeight(dp(40)); card.addView(b);
+              b.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+                public void onProgressChanged(SeekBar x,int p,boolean u){t.setText(n+": "+p); if(u)s.edit().putInt(k,p).apply();}
+                public void onStartTrackingTouch(SeekBar x){} public void onStopTrackingTouch(SeekBar x){}
+              });
+            }
+            void pick(String k,String n,String[] o,int d){
+              TextView t=text(n+"  ·  "+o[s.getInt(k,d)],17); t.setPadding(0,dp(16),0,dp(16)); card.addView(t);
+              t.setOnClickListener(v->new AlertDialog.Builder(this).setTitle(n).setSingleChoiceItems(o,s.getInt(k,d),(x,i)->{
+                s.edit().putInt(k,i).apply(); t.setText(n+"  ·  "+o[i]); x.dismiss();}).show());
+            }
+            void button(String n){
+              Button b=new Button(this); b.setText(n); card.addView(b);
+              b.setOnClickListener(v->startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1));
+            }
+            void edit(){
+              EditText e=new EditText(this); e.setHint("Gizlenecek id / sınıf adları"); e.setText(s.getString("ids2",Lock.IDS)); card.addView(e);
+              e.setOnFocusChangeListener((v,f)->{if(!f)s.edit().putString("ids2",e.getText().toString()).apply();});
+            }
+            protected void onPause(){ View f=getCurrentFocus(); if(f!=null)f.clearFocus(); super.onPause(); }
+            protected void onActivityResult(int q,int r,Intent d){
+              if(r!=RESULT_OK||d==null)return;
+              try{
+                File tmp=new File(getCacheDir(),"f");
+                try(InputStream in=getContentResolver().openInputStream(d.getData())){Files.copy(in,tmp.toPath(),StandardCopyOption.REPLACE_EXISTING);}
+                new Typeface.Builder(tmp).setFallback(null).build().getClass();
+                Files.copy(tmp.toPath(),P.font(this).toPath(),StandardCopyOption.REPLACE_EXISTING);
+                s.edit().putInt("font",10).apply(); recreate();
+              }catch(Exception x){Toast.makeText(this,"Geçersiz font",0).show();}
+            }
           }
           EOF
-
-          cat << 'EOF' > app/src/main/java/com/coloros17/lockscreen/oneui/ui/SettingsActivity.kt
-          package com.coloros17.lockscreen.oneui.ui
-
-          import android.content.Intent
-          import android.graphics.Color
-          import android.graphics.Typeface
-          import android.net.Uri
-          import android.os.Bundle
-          import android.view.Gravity
-          import android.view.View
-          import android.widget.AdapterView
-          import android.widget.ArrayAdapter
-          import android.widget.Button
-          import android.widget.LinearLayout
-          import android.widget.ScrollView
-          import android.widget.SeekBar
-          import android.widget.Spinner
-          import android.widget.TextView
-          import android.widget.Toast
-          import androidx.activity.result.contract.ActivityResultContracts
-          import androidx.appcompat.app.AppCompatActivity
-          import com.coloros17.lockscreen.oneui.R
-          import com.coloros17.lockscreen.oneui.config.ModPrefs
-          import com.google.android.material.materialswitch.MaterialSwitch
-          import java.io.File
-
-          class SettingsActivity : AppCompatActivity() {
-
-              private val prefs by lazy { ModPrefs.getWorldReadablePrefs(this) }
-
-              private val fontPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-                  uri ?: return@registerForActivityResult
-                  val outFile = File(filesDir, "custom_font.ttf")
-                  contentResolver.openInputStream(uri)?.use { input ->
-                      outFile.outputStream().use { output -> input.copyTo(output) }
-                  }
-                  prefs.edit().putString(ModPrefs.KEY_CUSTOM_FONT_PATH, outFile.absolutePath).apply()
-                  Toast.makeText(this, "Özel font kaydedildi (TTF/OTF)", Toast.LENGTH_SHORT).show()
-              }
-
-              private val fpIconPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-                  uri ?: return@registerForActivityResult
-                  val outFile = File(filesDir, "custom_fp_icon.png")
-                  contentResolver.openInputStream(uri)?.use { input ->
-                      outFile.outputStream().use { output -> input.copyTo(output) }
-                  }
-                  prefs.edit()
-                      .putBoolean(ModPrefs.KEY_FP_CUSTOM_ICON, true)
-                      .putString(ModPrefs.KEY_FP_ICON_PATH, outFile.absolutePath)
-                      .apply()
-                  Toast.makeText(this, "Parmak izi simgesi güncellendi", Toast.LENGTH_SHORT).show()
-              }
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-
-                  val scroll = ScrollView(this).apply {
-                      setBackgroundColor(getColor(R.color.oneui_bg))
-                  }
-
-                  val root = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(40, 140, 40, 80)
-                  }
-
-                  // One UI Geniş Başlık Alanı
-                  val headerTitle = TextView(this).apply {
-                      text = "ColorOS 17\nKilit Ekranı"
-                      textSize = 34f
-                      setTextColor(getColor(R.color.oneui_text_primary))
-                      typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                      gravity = Gravity.CENTER_HORIZONTAL
-                      setPadding(0, 40, 0, 16)
-                  }
-                  val headerSub = TextView(this).apply {
-                      text = "One UI 8.5 / 9.0 • LSPosed Modülü"
-                      textSize = 14f
-                      setTextColor(getColor(R.color.oneui_text_secondary))
-                      gravity = Gravity.CENTER_HORIZONTAL
-                      setPadding(0, 0, 0, 56)
-                  }
-                  root.addView(headerTitle)
-                  root.addView(headerSub)
-
-                  // Kart 1: Ana Modül & Şifre Efektleri
-                  val cardCore = createOneUICard().apply {
-                      addView(createSwitchRow("Modülü Aktifleştir", "SystemUI üzerine ColorOS 17 katmanı", ModPrefs.KEY_ENABLE_MODULE, true))
-                      addView(createDivider())
-                      addView(createSwitchRow("Stok Kilit Ekranını Değiştir", "Kaldır veya üzerine bindir", ModPrefs.KEY_OVERLAY_MODE, true))
-                      addView(createDivider())
-                      addView(createSwitchRow("Şifre Tuş Glow Efekti", "Butona dokununca parlama", ModPrefs.KEY_PIN_GLOW, true))
-                      addView(createDivider())
-                      addView(createSwitchRow("Hatalı Şifre Düşme Animasyonu", "Noktalar yerçekimiyle düşer", ModPrefs.KEY_PIN_FALL_ANIM, true))
-                  }
-                  root.addView(cardCore)
-
-                  // Kart 2: Cam & Akışkan Fizik
-                  val cardGlass = createOneUICard().apply {
-                      addView(createSwitchRow("Liquid Çekme Efekti", "Esnek sıvı çekme animasyonu", ModPrefs.KEY_LIQUID_PULL, true))
-                      addView(createDivider())
-                      addView(createSwitchRow("Refraction Glass", "Işık kırılmalı cam blur efekti", ModPrefs.KEY_REFRACTION_GLASS, true))
-                      addView(createDivider())
-                      val strengthLabel = TextView(this@SettingsActivity).apply {
-                          text = "Kırılma Yoğunluğu"
-                          textSize = 15f
-                          setTextColor(getColor(R.color.oneui_text_primary))
-                          setPadding(8, 24, 8, 8)
-                      }
-                      val strengthBar = SeekBar(this@SettingsActivity).apply {
-                          max = 40
-                          progress = prefs.getInt(ModPrefs.KEY_REFRACTION_STRENGTH, 24)
-                          setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                              override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
-                                  if (fromUser) prefs.edit().putInt(ModPrefs.KEY_REFRACTION_STRENGTH, value).apply()
-                              }
-                              override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                              override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-                          })
-                      }
-                      addView(strengthLabel)
-                      addView(strengthBar)
-                  }
-                  root.addView(cardGlass)
-
-                  // Kart 3: Saat, Fontlar (10 hazır + özel TTF/OTF) & Animasyon
-                  val cardFonts = createOneUICard().apply {
-                      addView(createSwitchRow("Basılı Tutarak Saat Değiştir", "Kilit ekranında saate uzun bas", ModPrefs.KEY_CLOCK_LONG_PRESS, true))
-                      addView(createDivider())
-
-                      val fontTitle = TextView(this@SettingsActivity).apply {
-                          text = "Hazır Fontlar (10 Adet)"
-                          textSize = 15f
-                          setTextColor(getColor(R.color.oneui_text_primary))
-                          setPadding(8, 20, 8, 8)
-                      }
-                      val fontSpinner = Spinner(this@SettingsActivity).apply {
-                          adapter = ArrayAdapter(
-                              this@SettingsActivity,
-                              android.R.layout.simple_spinner_dropdown_item,
-                              resources.getStringArray(R.array.preset_fonts)
-                          )
-                          onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                              override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                                  val file = ModPrefs.BUNDLED_FONTS.getOrElse(pos) { "Inter.ttf" }
-                                  prefs.edit().putString(ModPrefs.KEY_SELECTED_FONT, file).apply()
-                              }
-                              override fun onNothingSelected(p: AdapterView<*>?) {}
-                          }
-                      }
-                      val importFontBtn = createOneUIButton("Özel Font Seç (.TTF / .OTF)") {
-                          fontPicker.launch(arrayOf("*/*"))
-                      }
-                      val animTitle = TextView(this@SettingsActivity).apply {
-                          text = "Animasyon Profili"
-                          textSize = 15f
-                          setTextColor(getColor(R.color.oneui_text_primary))
-                          setPadding(8, 24, 8, 8)
-                      }
-                      val animSpinner = Spinner(this@SettingsActivity).apply {
-                          adapter = ArrayAdapter(
-                              this@SettingsActivity,
-                              android.R.layout.simple_spinner_dropdown_item,
-                              resources.getStringArray(R.array.animation_profiles)
-                          )
-                          setSelection(prefs.getInt(ModPrefs.KEY_ANIMATION_PROFILE, 0))
-                          onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                              override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                                  prefs.edit().putInt(ModPrefs.KEY_ANIMATION_PROFILE, pos).apply()
-                              }
-                              override fun onNothingSelected(p: AdapterView<*>?) {}
-                          }
-                      }
-                      addView(fontTitle)
-                      addView(fontSpinner)
-                      addView(importFontBtn)
-                      addView(createDivider())
-                      addView(animTitle)
-                      addView(animSpinner)
-                  }
-                  root.addView(cardFonts)
-
-                  // Kart 4: Now Bar Müzik & Parmak İzi
-                  val cardMedia = createOneUICard().apply {
-                      addView(createSwitchRow("Now Bar Glowlu Müzik", "Parlayan canlı kapsül", ModPrefs.KEY_NOWBAR_GLOW, true))
-                      addView(createDivider())
-                      addView(createSwitchRow("Büyüyen Glass Müzik Oynatıcı", "Bara dokununca büyük kart açılır", ModPrefs.KEY_NOWBAR_EXPANDED_PLAYER, true))
-                      addView(createDivider())
-                      addView(createSwitchRow("Saat Geçiş Animasyonu", "Player açılınca saat yukarı çıkar", ModPrefs.KEY_CLOCK_SHIFT_ANIM, true))
-                      addView(createDivider())
-                      val fpBtn = createOneUIButton("Parmak İzi Simgesi Seç (Local)") {
-                          fpIconPicker.launch(arrayOf("image/*"))
-                      }
-                      addView(fpBtn)
-                  }
-                  root.addView(cardMedia)
-
-                  scroll.addView(root)
-                  setContentView(scroll)
-              }
-
-              private fun createOneUICard(): LinearLayout {
-                  return LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setBackgroundResource(R.drawable.oneui_card_bg)
-                      setPadding(36, 20, 36, 20)
-                      layoutParams = LinearLayout.LayoutParams(
-                          LinearLayout.LayoutParams.MATCH_PARENT,
-                          LinearLayout.LayoutParams.WRAP_CONTENT
-                      ).apply { bottomMargin = 32 }
-                  }
-              }
-
-              private fun createDivider(): View {
-                  return View(this).apply {
-                      setBackgroundColor(getColor(R.color.oneui_divider))
-                      layoutParams = LinearLayout.LayoutParams(
-                          LinearLayout.LayoutParams.MATCH_PARENT, 2
-                      ).apply { setMargins(8, 8, 8, 8) }
-                  }
-              }
-
-              private fun createSwitchRow(title: String, subtitle: String, key: String, defaultValue: Boolean): View {
-                  val row = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER_VERTICAL
-                      setPadding(8, 20, 8, 20)
-                  }
-                  val texts = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                  }
-                  texts.addView(TextView(this).apply {
-                      text = title
-                      textSize = 16f
-                      setTextColor(getColor(R.color.oneui_text_primary))
-                  })
-                  texts.addView(TextView(this).apply {
-                      text = subtitle
-                      textSize = 13f
-                      setTextColor(getColor(R.color.oneui_text_secondary))
-                  })
-                  val toggle = MaterialSwitch(this).apply {
-                      isChecked = prefs.getBoolean(key, defaultValue)
-                      setOnCheckedChangeListener { _, checked ->
-                          prefs.edit().putBoolean(key, checked).apply()
-                      }
-                  }
-                  row.addView(texts)
-                  row.addView(toggle)
-                  return row
-              }
-
-              private fun createOneUIButton(label: String, onClick: () -> Unit): Button {
-                  return Button(this).apply {
-                      text = label
-                      isAllCaps = false
-                      setTextColor(Color.WHITE)
-                      backgroundTintList = android.content.res.ColorStateList.valueOf(getColor(R.color.oneui_accent))
-                      layoutParams = LinearLayout.LayoutParams(
-                          LinearLayout.LayoutParams.MATCH_PARENT,
-                          LinearLayout.LayoutParams.WRAP_CONTENT
-                      ).apply { topMargin = 20; bottomMargin = 12 }
-                      setOnClickListener { onClick() }
-                  }
-              }
+          cat > $P/Lock.java <<'EOF'
+          package com.bricko.colorscreen;
+          import android.app.KeyguardManager; import android.content.*; import android.graphics.*; import android.graphics.drawable.*;
+          import android.media.MediaMetadata; import android.media.session.*; import android.net.Uri; import android.os.*;
+          import android.view.*; import android.widget.*;
+          import java.util.*; import de.robv.android.xposed.XposedBridge;
+          class Lock extends FrameLayout {
+            static final String IDS="keyguard_clock_container,keyguard_status_view,FaceWidgetContainer,ClockView,NowBarCardStackView";
+            static final String[] FAM={"sec","sans-serif-thin","sans-serif-light","sans-serif-black","sans-serif-condensed","serif","monospace","serif-monospace","casual","cursive"};
+            static final int[] COLORS={-1,0xff8fd3ff,0xffffb3d9,0xffb6f5b0,0xffffe58a};
+            static final Uri URI=Uri.parse("content://com.bricko.colorscreen");
+            final ViewGroup host; final View fx;
+            final LinearLayout clock,card,buttons; final TextClock time,date; final ImageView art; final TextView title,play;
+            Bundle cfg=new Bundle(); MediaController media; boolean open,shown,bouncer;
+            float gx,gy; long glowAt,dropAt;
+            int i(String k,int d){try{return Integer.parseInt(cfg.getString(k));}catch(Exception e){return d;}}
+            int dp(int v){return (int)(v*getResources().getDisplayMetrics().density);}
+            GradientDrawable glass(){GradientDrawable g=new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{0x66ffffff,0x22ffffff});g.setCornerRadius(dp(34));g.setStroke(dp(1),0x88ffffff);return g;}
+            TextClock tc(String f12,String f24,int sz){TextClock t=new TextClock(getContext());t.setFormat12Hour(f12);t.setFormat24Hour(f24);t.setTextSize(sz);t.setGravity(17);clock.addView(t);return t;}
+            TextView ctl(String x,Runnable r){TextView t=new TextView(getContext());t.setText(x);t.setTextSize(26);t.setTextColor(-1);t.setPadding(dp(24),dp(10),dp(24),dp(4));t.setOnClickListener(v->{if(media!=null)r.run();});buttons.addView(t);return t;}
+            Lock(Context c,ViewGroup h){
+              super(c); host=h;
+              clock=new LinearLayout(c); clock.setOrientation(1); addView(clock,new LayoutParams(-1,-2));
+              date=tc("EEE, d MMMM","EEE, d MMMM",18); time=tc("h:mm","HH:mm",96);
+              time.setOnLongClickListener(v->{ try{cfg=c.getContentResolver().call(URI,"font",String.valueOf((i("font",0)+1)%10),null); style();}catch(Exception e){} return true;});
+              card=new LinearLayout(c); card.setOrientation(1); card.setGravity(17); card.setPadding(dp(14),dp(12),dp(14),dp(12)); card.setBackground(glass()); card.setElevation(dp(12));
+              LayoutParams lp=new LayoutParams(dp(330),-2,81); lp.bottomMargin=dp(130); addView(card,lp);
+              art=new ImageView(c); art.setScaleType(ImageView.ScaleType.CENTER_CROP); art.setClipToOutline(true);
+              GradientDrawable r=new GradientDrawable(); r.setCornerRadius(dp(22)); art.setBackground(r); card.addView(art,dp(52),dp(52));
+              title=new TextView(c); title.setTextColor(-1); title.setGravity(17); title.setSingleLine(); card.addView(title,-1,-2);
+              buttons=new LinearLayout(c); buttons.setGravity(17); card.addView(buttons,-1,-2);
+              ctl("⏮",()->media.getTransportControls().skipToPrevious());
+              play=ctl("⏯",()->{PlaybackState p=media.getPlaybackState(); if(p!=null&&p.getState()==PlaybackState.STATE_PLAYING)media.getTransportControls().pause(); else media.getTransportControls().play();});
+              ctl("⏭",()->media.getTransportControls().skipToNext());
+              buttons.setVisibility(GONE); card.setVisibility(GONE);
+              OnClickListener t=v->expand(!open); art.setOnClickListener(t); title.setOnClickListener(t);
+              fx=new View(c){ Paint p=new Paint(1); protected void onDraw(Canvas k){
+                long now=SystemClock.uptimeMillis(); float a=(now-glowAt)/450f;
+                if(a<1){p.setShader(new RadialGradient(gx,gy,dp(70),Color.argb((int)(170*(1-a)),255,255,255),0,Shader.TileMode.CLAMP));k.drawCircle(gx,gy,dp(70),p);p.setShader(null);}
+                float d=(now-dropAt)/1000f; int n=i("dots",6);
+                if(d<1.2f){for(int j=0;j<n;j++){float q=Math.max(0,d-j*.05f);p.setColor(Color.argb((int)(255*Math.max(0,1-q)),255,255,255));
+                  k.drawCircle(getWidth()/2f+(j-(n-1)/2f)*dp(22)+(j%2==0?-1:1)*q*dp(18),getHeight()*i("dotY",22)/100f+q*q*dp(260),dp(5),p);}}
+                if(a<1||d<1.2f)postInvalidateOnAnimation();
+              }};
+              h.addView(this,new ViewGroup.LayoutParams(-1,-1)); h.addView(fx,new ViewGroup.LayoutParams(-1,-1));
+              h.getViewTreeObserver().addOnPreDrawListener(()->{safe();return true;});
+              post(new Runnable(){public void run(){ safe(); try{if(shown)music();}catch(Throwable t){XposedBridge.log(t);} postDelayed(this,700);}});
+            }
+              final Map<View,Float> hidden=new HashMap<>(); boolean pin,dumped; long last;
+            void scan(View v,String[] keys,boolean dump){
+              if(v==this||v==fx)return;
+              String n=v.getClass().getSimpleName(),id="";
+              try{ if(v.getId()>0)id=v.getResources().getResourceEntryName(v.getId()); }catch(Exception e){}
+              if(dump)XposedBridge.log("CS "+n+" #"+id+(v.isShown()?"":" (gizli)"));
+              if(n.startsWith("Keyguard")&&n.matches("(?i).*(pin|password|pattern)view")&&v.isShown()&&v.getHeight()>0&&v.getAlpha()>.1f)pin=true;
+              if(keys!=null)for(String k:keys){k=k.trim();
+                if(!k.isEmpty()&&(id.equals(k)||n.contains(k))&&!(k.startsWith("NowBar")&&media==null)){
+                  if(!hidden.containsKey(v))hidden.put(v,v.getAlpha()); if(v.getAlpha()!=0)v.setAlpha(0); break;}}
+              if(v instanceof ViewGroup){ViewGroup g=(ViewGroup)v; for(int j=0;j<g.getChildCount();j++)scan(g.getChildAt(j),keys,dump);}
+            }
+            void restore(){ for(Map.Entry<View,Float> e:hidden.entrySet())e.getKey().setAlpha(e.getValue()); hidden.clear(); }
+            void safe(){ try{sync();}catch(Throwable t){XposedBridge.log(t);} }
+            void sync(){
+              long now=SystemClock.uptimeMillis(); if(now-last<150)return; last=now;
+              boolean locked=getContext().getSystemService(KeyguardManager.class).isKeyguardLocked();
+              if(locked&&!shown){load(); dumped=false;}
+              boolean on=locked&&i("on",1)==1;
+              pin=false;
+              if(on){ boolean dump=i("dump",0)==1&&!dumped; dumped=true;
+                scan(host,i("hide",1)==1&&!bouncer?cfg.getString("ids2",IDS).split(","):null,dump); }
+              bouncer=pin;
+              if(!on||bouncer)restore();
+            int vis=on&&!bouncer?VISIBLE:GONE; if(getVisibility()!=vis)setVisibility(vis);
+              if(on&&!shown){ clock.setAlpha(0); int a=i("anim",1); clock.setTranslationY(a==1?dp(60):0); clock.setScaleX(a==2?.7f:1); clock.setScaleY(a==2?.7f:1);
+                clock.animate().alpha(1).translationY(0).scaleX(1).scaleY(1).setDuration(500).start(); open=false; buttons.setVisibility(GONE); }
+              shown=locked;
+            }
+            void load(){ try{Bundle b=getContext().getContentResolver().call(URI,"get",null,null); if(b!=null)cfg=b; style();}catch(Exception e){} }
+            void style(){
+              int f=i("font",0),col=COLORS[i("color",0)]; Typeface t=Typeface.create(f<10?FAM[f]:"sec",0);
+              if(f==10) try(ParcelFileDescriptor p=getContext().getContentResolver().openFileDescriptor(URI,"r")){t=new Typeface.Builder(p.getFileDescriptor()).build();}catch(Exception e){}
+              time.setTypeface(t); date.setTypeface(t); time.setTextColor(col); date.setTextColor(col); time.setTextSize(i("size",96));
+              ((LayoutParams)clock.getLayoutParams()).topMargin=getResources().getDisplayMetrics().heightPixels*i("clockY",9)/100; clock.requestLayout();
+            }
+            void expand(boolean o){
+              open=o; buttons.setVisibility(o?VISIBLE:GONE); int s=dp(o?260:52); art.getLayoutParams().width=s; art.getLayoutParams().height=s; art.requestLayout();
+              clock.animate().translationY(o?-dp(36):0).scaleX(o?.8f:1).scaleY(o?.8f:1).setDuration(350).start();
+              card.setScaleX(.9f); card.setScaleY(.9f); card.animate().scaleX(1).scaleY(1).setDuration(350).setInterpolator(new android.view.animation.OvershootInterpolator()).start();
+            }
+            void music(){
+              media=null;
+              try{ if(i("music",1)==1) for(MediaController m:getContext().getSystemService(MediaSessionManager.class).getActiveSessions(null)){
+                PlaybackState p=m.getPlaybackState(); if(p!=null&&(p.getState()==PlaybackState.STATE_PLAYING||p.getState()==PlaybackState.STATE_PAUSED)){media=m;break;}}
+              }catch(Exception e){}
+              MediaMetadata d=media==null?null:media.getMetadata();
+              if(d==null){ if(open)expand(false); if(card.getVisibility()==VISIBLE)restore(); card.setVisibility(GONE); return; }
+              card.setVisibility(VISIBLE);
+              String x=d.getString(MediaMetadata.METADATA_KEY_TITLE)+"\n"+d.getString(MediaMetadata.METADATA_KEY_ARTIST);
+              title.setSingleLine(false); title.setMaxLines(2); if(!x.contentEquals(title.getText()))title.setText(x);
+              Bitmap b=d.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART); if(b==null)b=d.getBitmap(MediaMetadata.METADATA_KEY_ART); art.setImageBitmap(b);
+              card.setOutlineSpotShadowColor(i("musicGlow",1)==1?0xff40b0ff:Color.BLACK); card.setOutlineAmbientShadowColor(i("musicGlow",1)==1?0xff40b0ff:Color.BLACK);
+              card.setElevation(dp(i("musicGlow",1)==1?28:4));
+            }
+            void touch(float x,float y){ if(bouncer&&i("glow",1)==1){gx=x;gy=y;glowAt=SystemClock.uptimeMillis();fx.invalidate();} }
+            void wrong(){ if(i("drop",1)==1){dropAt=SystemClock.uptimeMillis();fx.invalidate();} }
           }
           EOF
-
-      - name: Download 10 Bundled Open-Source TTF Fonts
-        run: |
-          mkdir -p app/src/main/assets/fonts
-          download_font() {
-            local name="$1"
-            local url="$2"
-            if [ ! -s "app/src/main/assets/fonts/${name}" ]; then
-              curl -fsSL "$url" -o "app/src/main/assets/fonts/${name}" || echo "WARN: Failed to fetch ${name}"
-            fi
+          cat > $P/Hook.java <<'EOF'
+          package com.bricko.colorscreen;
+          import android.view.*;
+          import de.robv.android.xposed.*; import de.robv.android.xposed.callbacks.XC_LoadPackage;
+          public class Hook implements IXposedHookLoadPackage {
+            static Lock lock;
+            public void handleLoadPackage(XC_LoadPackage.LoadPackageParam p) throws Throwable {
+              if(!"com.android.systemui".equals(p.packageName))return;
+              XposedBridge.hookAllMethods(XposedHelpers.findClass("android.view.WindowManagerImpl",null),"addView",new XC_MethodHook(){
+                protected void afterHookedMethod(MethodHookParam m){
+                  View v=(View)m.args[0];
+                  if(!v.getClass().getName().contains("NotificationShadeWindowView"))return;
+                  v.post(()->{try{ if(lock==null||lock.host!=v) lock=new Lock(v.getContext(),(ViewGroup)v);}catch(Throwable t){XposedBridge.log(t);}});
+                }});
+              XposedBridge.hookAllMethods(ViewGroup.class,"dispatchTouchEvent",new XC_MethodHook(){
+                protected void beforeHookedMethod(MethodHookParam m){
+                  MotionEvent e=(MotionEvent)m.args[0];
+                  if(lock!=null&&m.thisObject==lock.host&&e.getActionMasked()==MotionEvent.ACTION_DOWN)lock.touch(e.getX(),e.getY());
+                }});
+                  XposedBridge.hookAllMethods(XposedHelpers.findClass("com.android.internal.widget.LockPatternUtils",p.classLoader),"reportFailedPasswordAttempt",new XC_MethodHook(){
+                protected void afterHookedMethod(MethodHookParam m){ Lock l=lock; if(l!=null)l.post(l::wrong); }});
+              XposedBridge.hookAllMethods(XposedHelpers.findClass("com.android.internal.widget.LockPatternUtils",p.classLoader),"checkCredential",new XC_MethodHook(){
+                protected void afterHookedMethod(MethodHookParam m){
+                  Lock l=lock; if(l!=null&&!m.hasThrowable()&&Boolean.FALSE.equals(m.getResult()))l.post(l::wrong);
+                }});
+            }
           }
-          download_font "Inter.ttf" "https://github.com/google/fonts/raw/main/ofl/inter/Inter%5Bopsz%2Cwght%5D.ttf"
-          download_font "Poppins.ttf" "https://github.com/google/fonts/raw/main/ofl/poppins/Poppins-Regular.ttf"
-          download_font "Outfit.ttf" "https://github.com/google/fonts/raw/main/ofl/outfit/Outfit%5Bwght%5D.ttf"
-          download_font "PlusJakartaSans.ttf" "https://github.com/google/fonts/raw/main/ofl/plusjakartasans/PlusJakartaSans%5Bwght%5D.ttf"
-          download_font "SpaceGrotesk.ttf" "https://github.com/google/fonts/raw/main/ofl/spacegrotesk/SpaceGrotesk%5Bwght%5D.ttf"
-          download_font "Manrope.ttf" "https://github.com/google/fonts/raw/main/ofl/manrope/Manrope%5Bwght%5D.ttf"
-          download_font "DMSans.ttf" "https://github.com/google/fonts/raw/main/ofl/dmsans/DMSans%5Bopsz%2Cwght%5D.ttf"
-          download_font "Montserrat.ttf" "https://github.com/google/fonts/raw/main/ofl/montserrat/Montserrat%5Bwght%5D.ttf"
-          download_font "JetBrainsMono.ttf" "https://github.com/google/fonts/raw/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf"
-          download_font "Nunito.ttf" "https://github.com/google/fonts/raw/main/ofl/nunito/Nunito%5Bwght%5D.ttf"
-          ls -lh app/src/main/assets/fonts/
-
-      - name: Build Signed Release APK
-        run: |
-          gradle assembleRelease --stacktrace --no-daemon
-
-      - name: Verify APK Signature (v1/v2/v3/v4)
-        run: |
-          APK_FILE=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
-          echo "Found APK: $APK_FILE"
-          "$ANDROID_HOME/build-tools/${BUILD_TOOLS_VERSION}/apksigner" verify --verbose --print-certs "$APK_FILE"
-          cp "$APK_FILE" "${APP_NAME}-OneUI-signed.apk"
-
-      - name: Upload Signed APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ColorOS17-Lockscreen-OneUI-Signed-APK
-          path: ${{ env.APP_NAME }}-OneUI-signed.apk
-          retention-days: 30
-
-      - name: Upload Generated Keystore Backup (if Secret not yet configured)
-        if: steps.keystore.outputs.using_secret == 'false'
-        uses: actions/upload-artifact@v4
-        with:
-          name: permanent-keystore-backup
-          path: keystore/release.jks
-          retention-days: 14
+          EOF
+      - run: gradle :app:assembleRelease --no-daemon
+      - uses: actions/upload-artifact@v4
+        with: {name: ColorScreen, path: app/build/outputs/apk/release/*.apk}

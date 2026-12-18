@@ -1,0 +1,3 @@
+-keep class com.coloros17.oneuilock.xposed.** { *; }
+-keep class de.robv.android.xposed.** { *; }
+-dontwarn de.robv.android.xposed.**

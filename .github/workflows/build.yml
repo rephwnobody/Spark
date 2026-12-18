@@ -158,7 +158,7 @@ jobs:
           import android.app.KeyguardManager; import android.content.*; import android.graphics.*; import android.graphics.drawable.*;
           import android.media.MediaMetadata; import android.media.session.*; import android.net.Uri; import android.os.*;
           import android.view.*; import android.widget.*;
-          import java.util.*; import de.robv.android.xposed.XposedBridge;
+          import android.media.session.MediaController; import java.util.*; import de.robv.android.xposed.XposedBridge;
           class Lock extends FrameLayout {
             static final String IDS="keyguard_clock_container,keyguard_status_view,FaceWidgetContainer,ClockView,NowBarCardStackView";
             static final String[] FAM={"sec","sans-serif-thin","sans-serif-light","sans-serif-black","sans-serif-condensed","serif","monospace","serif-monospace","casual","cursive"};
